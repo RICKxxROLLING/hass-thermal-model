@@ -53,3 +53,16 @@ python -m pytest tests/test_model.py          # pure model tests, no HA needed
 pip install pytest-homeassistant-custom-component
 python -m pytest tests                        # full suite
 ```
+
+## Dashboard card
+`www/thermal-curve-card.js` is a small dependency-free card that plots the learned heat pump (with and without aux) and cooling capacity against outdoor temperature, from each zone's `model_1_hour_error` sensor. Register it as a dashboard module resource, then:
+```yaml
+type: custom:thermal-curve-card
+title: Heating
+mode: heat          # or cool
+indoor: 68          # reference indoor temperature for the net-rate line
+outdoor: sensor.hvac_outdoor_reference
+zones:
+  - {name: Upstairs, entity: sensor.thermal_model_upstairs_model_1_hour_error, color: "#58A6F0"}
+  - {name: Downstairs, entity: sensor.thermal_model_downstairs_model_1_hour_error, color: "#6FCF97"}
+```
