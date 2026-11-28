@@ -60,3 +60,10 @@ def test_base_load_and_pv_lookup():
     assert abs(b.at(13) - 1.5) < 1e-9 and abs(b.at(3) - 1.5) < 1e-9
     hourly = [(0.0, 0.0), (3600.0, 4.0)]
     assert pv_kw_at(hourly, 4000.0) == 4.0 and pv_kw_at(hourly, 99999.0) == 0.0
+
+
+def test_base_load_seed():
+    b = BaseLoad()
+    assert not b.seeded()
+    b.seed({h: [1.0 + h / 10] for h in range(24)})
+    assert b.seeded() and abs(b.at(12) - 2.2) < 1e-9

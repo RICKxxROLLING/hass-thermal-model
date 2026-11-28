@@ -288,7 +288,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._request_fr24_tracking()
         self.eta = self._house_eta()
 
-        if self.data is None or self._outputs_dirty or learn_tick or new_recovery:
+        no_sched = not self.schedule and self._tick <= 15   # block sensors may load after us
+        if self.data is None or self._outputs_dirty or learn_tick or new_recovery or no_sched:
             self._outputs_dirty = False
             self.schedule = self._read_schedule()
             self._read_energy()
@@ -1238,6 +1239,49 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
 
     # ---------------- backfill from recorder ----------------
+
+    async def async_seed_base_load(self, days: int = 14) -> int:
+        """Seed the hourly non-HVAC house load from recorder statistics (hourly means)."""
+        from homeassistant.components.recorder import get_instance
+        from homeassistant.components.recorder.statistics import statistics_during_period
+
+        house = self.cfg.get(CONF_HOUSE_LOAD)
+        hvac = [z.get(CONF_POWER) for z in self.zones if z.get(CONF_POWER)]
+        if not house:
+            return 0
+        ids = {house, *hvac}
+        start = dt_util.utcnow() - timedelta(days=days)
+        try:
+            stats = await get_instance(self.hass).async_add_executor_job(
+                statistics_during_period, self.hass, start, None, ids, "hour", None, {"mean"})
+        except Exception:  # noqa: BLE001 - statistics are optional
+            _LOGGER.debug("base-load seed: statistics unavailable", exc_info=True)
+            return 0
+
+        def kw(eid: str) -> float:
+            st = self._state(eid)
+            unit = str(st.attributes.get("unit_of_measurement") or "W").lower() if st else "w"
+            return 1.0 if unit == "kw" else 0.001
+
+        def rows(eid: str) -> dict[float, float]:
+            out = {}
+            for r in stats.get(eid) or []:
+                start_ts = r.get("start")
+                ts = start_ts.timestamp() if hasattr(start_ts, "timestamp") else float(start_ts)
+                if r.get("mean") is not None:
+                    out[ts] = float(r["mean"]) * kw(eid)
+            return out
+
+        h_rows = rows(house)
+        hv_rows = [rows(e) for e in hvac]
+        by_hour: dict[int, list[float]] = {}
+        for ts, v in h_rows.items():
+            sub = sum(r.get(ts, 0.0) for r in hv_rows)
+            hour = dt_util.as_local(dt_util.utc_from_timestamp(ts)).hour
+            by_hour.setdefault(hour, []).append(max(0.0, v - sub))
+        self.base_load.seed(by_hour)
+        self._outputs_dirty = True
+        return sum(len(v) for v in by_hour.values())
 
     async def async_backfill(self, days: int = BACKFILL_DAYS) -> dict[str, Any]:
         """Replay recorder history through the learner."""

@@ -112,6 +112,17 @@ class BaseLoad:
         self.kw[hour] = m + alpha * (kw - m)
         self.n[hour] = n + 1.0
 
+    def seeded(self) -> bool:
+        return sum(1 for h in range(24) if self.n.get(h, 0) >= 30) >= 20
+
+    def seed(self, by_hour: dict[int, list[float]]) -> None:
+        """Replace hours with history means (worth ~a week of live minutes each)."""
+        for h, vals in by_hour.items():
+            vals = [v for v in vals if v is not None and 0 <= v <= 60]
+            if vals:
+                self.kw[h] = sum(vals) / len(vals)
+                self.n[h] = float(60 * 7)
+
     def at(self, hour: int) -> float:
         if hour in self.kw:
             return self.kw[hour]
