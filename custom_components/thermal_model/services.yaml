@@ -1,0 +1,47 @@
+predict:
+  fields:
+    zone:
+      required: true
+      example: Upstairs
+      selector:
+        text:
+    target:
+      required: true
+      example: 69
+      selector:
+        number:
+          min: 40
+          max: 95
+          step: 0.5
+          unit_of_measurement: "°F"
+    mode:
+      required: true
+      selector:
+        select:
+          options: [heat, heat_aux, cool, "off"]
+    other_zones_mode:
+      selector:
+        select:
+          options: [heat, heat_aux, cool, "off"]
+    max_minutes:
+      default: 480
+      selector:
+        number:
+          min: 5
+          max: 1440
+          unit_of_measurement: min
+backfill:
+  fields:
+    days:
+      default: 10
+      selector:
+        number:
+          min: 1
+          max: 30
+          unit_of_measurement: d
+reset_zone:
+  fields:
+    zone:
+      required: true
+      selector:
+        text:

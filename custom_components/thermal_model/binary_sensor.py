@@ -1,0 +1,52 @@
+"""Model-ready flag per zone."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from homeassistant.components.binary_sensor import BinarySensorEntity
+from homeassistant.const import EntityCategory
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
+from .const import CONF_NAME, READY_MAX_RMSE, READY_MIN_UPDATES
+from .coordinator import ThermalCoordinator
+from .sensor import zone_device
+
+
+async def async_setup_entry(
+    hass: HomeAssistant, entry, async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    coord: ThermalCoordinator = entry.runtime_data
+    async_add_entities(ModelReady(coord, z[CONF_NAME]) for z in coord.zones)
+
+
+class ModelReady(CoordinatorEntity[ThermalCoordinator], BinarySensorEntity):
+    _attr_has_entity_name = True
+    _attr_translation_key = "model_ready"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coord: ThermalCoordinator, zone: str) -> None:
+        super().__init__(coord)
+        self.zone = zone
+        self._attr_unique_id = f"{coord.config_entry.entry_id}_{zone}_model_ready".lower()
+        self._attr_device_info = zone_device(coord, zone)
+
+    @property
+    def is_on(self) -> bool:
+        return bool((self.coordinator.data or {}).get(self.zone, {}).get("ready"))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        meta = (self.coordinator.data or {}).get("_meta", {})
+        z = (self.coordinator.data or {}).get(self.zone, {})
+        return {
+            "needs_updates": READY_MIN_UPDATES,
+            "needs_rmse_below": READY_MAX_RMSE,
+            "updates": z.get("updates"),
+            "rmse_1h": z.get("rmse_1h"),
+            "backfilled_at": meta.get("backfilled_at"),
+            "backfill_running": meta.get("backfill_running"),
+            "backfill_summary": meta.get("backfill_summary", {}).get(self.zone),
+        }

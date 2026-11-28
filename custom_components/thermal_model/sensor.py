@@ -1,0 +1,142 @@
+"""Per-zone prediction and diagnostic sensors."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from homeassistant.components.sensor import (
+    SensorDeviceClass, SensorEntity, SensorEntityDescription, SensorStateClass,
+)
+from homeassistant.const import EntityCategory, UnitOfTemperature, UnitOfTime
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
+from .const import CONF_NAME, DOMAIN
+from .coordinator import ThermalCoordinator
+
+RATE_UNIT = "°F/h"
+
+
+def _r(v: Any, nd: int = 2) -> Any:
+    return round(v, nd) if isinstance(v, (int, float)) else v
+
+
+@dataclass(frozen=True, kw_only=True)
+class ThermalSensorDescription(SensorEntityDescription):
+    value: Callable[[dict[str, Any]], Any]
+    attrs: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+
+
+SENSORS: tuple[ThermalSensorDescription, ...] = (
+    ThermalSensorDescription(
+        key="time_to_target", translation_key="time_to_target",
+        device_class=SensorDeviceClass.DURATION, native_unit_of_measurement=UnitOfTime.MINUTES,
+        state_class=SensorStateClass.MEASUREMENT,
+        value=lambda z: z.get("time_to_target"),
+        attrs=lambda z: {
+            "mode": z.get("target_mode"),
+            "target": z.get("target"),
+            "p10": z.get("time_to_target_p10"),
+            "p90": z.get("time_to_target_p90"),
+            "with_aux": z.get("time_to_target_with_aux"),
+        },
+    ),
+    ThermalSensorDescription(
+        key="free_float", translation_key="free_float",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
+        state_class=SensorStateClass.MEASUREMENT, suggested_display_precision=1,
+        value=lambda z: _r(z.get("free_float")),
+    ),
+    ThermalSensorDescription(
+        key="temp_in_60", translation_key="temp_in_60",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
+        state_class=SensorStateClass.MEASUREMENT, suggested_display_precision=1,
+        value=lambda z: _r(z.get("temp_in_60")),
+    ),
+    ThermalSensorDescription(
+        key="heat_rate", translation_key="heat_rate",
+        native_unit_of_measurement=RATE_UNIT, state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=2,
+        value=lambda z: _r(z.get("heat_rate")),
+        attrs=lambda z: {"with_aux": _r(z.get("heat_rate_aux")), "drift": _r(z.get("drift_rate"))},
+    ),
+    ThermalSensorDescription(
+        key="cool_rate", translation_key="cool_rate",
+        native_unit_of_measurement=RATE_UNIT, state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=2,
+        value=lambda z: _r(z.get("cool_rate")),
+        attrs=lambda z: {"drift": _r(z.get("drift_rate"))},
+    ),
+    ThermalSensorDescription(
+        key="hvac_stage", translation_key="hvac_stage",
+        device_class=SensorDeviceClass.ENUM,
+        options=["idle", "heat_pump", "heat_pump_aux", "aux_only", "cooling"],
+        value=lambda z: z.get("stage"),
+        attrs=lambda z: {"aux_known": z.get("aux_known")},
+    ),
+    ThermalSensorDescription(
+        key="model_rmse", translation_key="model_rmse",
+        native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
+        state_class=SensorStateClass.MEASUREMENT, suggested_display_precision=2,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value=lambda z: _r(z.get("rmse_1h"), 3),
+        attrs=lambda z: {
+            "updates": z.get("updates"),
+            "rejected": z.get("rejected"),
+            "samples": z.get("samples"),
+            "params": z.get("params"),
+        },
+    ),
+)
+
+
+async def async_setup_entry(
+    hass: HomeAssistant, entry, async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    coord: ThermalCoordinator = entry.runtime_data
+    async_add_entities(
+        ThermalSensor(coord, zone[CONF_NAME], desc) for zone in coord.zones for desc in SENSORS
+    )
+
+
+def zone_device(coord: ThermalCoordinator, zone: str) -> DeviceInfo:
+    return DeviceInfo(
+        identifiers={(DOMAIN, f"{coord.config_entry.entry_id}_{zone}")},
+        name=f"Thermal model {zone}",
+        manufacturer="hass-thermal-model",
+        model="Grey-box RC zone model",
+    )
+
+
+class ThermalSensor(CoordinatorEntity[ThermalCoordinator], SensorEntity):
+    _attr_has_entity_name = True
+    # Learned parameters change every 5 minutes; keep them out of the recorder.
+    _unrecorded_attributes = frozenset({"params", "samples"})
+    entity_description: ThermalSensorDescription
+
+    def __init__(self, coord: ThermalCoordinator, zone: str, desc: ThermalSensorDescription) -> None:
+        super().__init__(coord)
+        self.entity_description = desc
+        self.zone = zone
+        self._attr_unique_id = f"{coord.config_entry.entry_id}_{zone}_{desc.key}".lower()
+        self._attr_device_info = zone_device(coord, zone)
+
+    @property
+    def _zone_data(self) -> dict[str, Any]:
+        return (self.coordinator.data or {}).get(self.zone, {})
+
+    @property
+    def native_value(self) -> Any:
+        return self.entity_description.value(self._zone_data)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        if self.entity_description.attrs is None:
+            return None
+        return self.entity_description.attrs(self._zone_data)

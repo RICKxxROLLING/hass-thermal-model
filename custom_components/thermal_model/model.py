@@ -1,0 +1,424 @@
+"""Grey-box thermal model for one HVAC zone. Pure Python, no Home Assistant imports.
+
+The zone obeys a linear-in-parameters heat balance, written as a rate of
+indoor temperature change (°F per hour):
+
+    dTin/dt = a·(Tout−Tin) + aw·wind·(Tout−Tin) + k·(Tother−Tin) + g·(Tbound−Tin)
+            + Σ_f s_f·I_f                      solar on facades E/S/W/N
+            + hp·Σ_j h_j·φ_j(Tout)             heat pump capacity curve (hat basis)
+            + aux·q_aux                        aux strip boost
+            + cool·Σ_j c_j·ψ_j(Tout) + cool·r·(RH−50)/10
+            + b0 + b1·sin(2πh/24) + b2·cos(2πh/24)   internal gains
+
+hp, aux and cool are the fraction of the window each stage ran. The capacity
+curves use hat (piecewise-linear) bases over outdoor temperature, so each knot
+only learns when the house actually runs near that outdoor temperature, and a
+knot learned last January keeps its value until next January.
+
+Parameters are learned by recursive least squares with exponential
+forgetting. Covariance is clamped to its prior so directions that are not
+excited (a knot out of season) widen back to their prior uncertainty instead
+of winding up, while their estimate stays put.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from dataclasses import dataclass, field
+from typing import Any
+
+HP_KNOTS: tuple[float, ...] = (10.0, 25.0, 40.0, 55.0, 70.0)
+COOL_KNOTS: tuple[float, ...] = (65.0, 75.0, 85.0, 95.0)
+
+FEATURES: tuple[str, ...] = (
+    "envelope",          # Tout − Tin
+    "wind",              # wind/10 · (Tout − Tin)
+    "coupling",          # Tother − Tin
+    "boundary",          # Tbound − Tin
+    "solar_e",
+    "solar_s",
+    "solar_w",
+    "solar_n",
+    *(f"hp_{int(k)}" for k in HP_KNOTS),
+    "aux",
+    *(f"cool_{int(k)}" for k in COOL_KNOTS),
+    "cool_rh",
+    "gain",
+    "gain_sin",
+    "gain_cos",
+)
+IDX = {name: i for i, name in enumerate(FEATURES)}
+DIM = len(FEATURES)
+
+# (prior mean, prior std) per feature, °F/hr per unit of the feature.
+DEFAULT_PRIOR: dict[str, tuple[float, float]] = {
+    "envelope": (0.04, 0.04),
+    "wind": (0.01, 0.02),
+    "coupling": (0.10, 0.10),
+    "boundary": (0.0, 0.05),
+    "solar_e": (0.8, 1.0),
+    "solar_s": (0.6, 1.0),
+    "solar_w": (0.5, 1.0),
+    "solar_n": (0.2, 0.5),
+    "hp_10": (1.2, 1.5),
+    "hp_25": (1.6, 1.5),
+    "hp_40": (2.2, 1.5),
+    "hp_55": (2.8, 1.5),
+    "hp_70": (3.2, 1.5),
+    "aux": (3.0, 2.0),
+    "cool_65": (-3.0, 1.5),
+    "cool_75": (-2.6, 1.5),
+    "cool_85": (-2.2, 1.5),
+    "cool_95": (-1.8, 1.5),
+    "cool_rh": (0.1, 0.3),
+    "gain": (0.2, 0.5),
+    "gain_sin": (0.0, 0.3),
+    "gain_cos": (0.0, 0.3),
+}
+
+# Physical sign constraints applied after each update.
+_NONNEG = ("envelope", "wind", "coupling", "boundary", "solar_e", "solar_s",
+           "solar_w", "solar_n", "aux")
+_MIN_HP = 0.2
+_MAX_COOL = -0.2
+
+
+def hat(x: float, knots: tuple[float, ...]) -> list[float]:
+    """Piecewise-linear interpolation weights for x over knots (sum to 1)."""
+    w = [0.0] * len(knots)
+    if x <= knots[0]:
+        w[0] = 1.0
+        return w
+    if x >= knots[-1]:
+        w[-1] = 1.0
+        return w
+    for i in range(len(knots) - 1):
+        lo, hi = knots[i], knots[i + 1]
+        if lo <= x <= hi:
+            f = (x - lo) / (hi - lo)
+            w[i] = 1 - f
+            w[i + 1] = f
+            return w
+    return w
+
+
+@dataclass
+class Inputs:
+    """Exogenous conditions and HVAC state averaged over a window."""
+
+    tout: float
+    wind: float = 0.0                 # mph
+    tother: float | None = None
+    tbound: float | None = None
+    solar: dict[str, float] = field(default_factory=lambda: {"e": 0, "s": 0, "w": 0, "n": 0})
+    hp: float = 0.0
+    aux: float = 0.0
+    cool: float = 0.0
+    rh: float = 50.0
+    hour: float = 12.0                # local hour of day
+
+
+def features(tin: float, x: Inputs) -> list[float]:
+    """Regressor vector for indoor temperature tin under inputs x."""
+    d_out = x.tout - tin
+    f = [0.0] * DIM
+    f[IDX["envelope"]] = d_out
+    f[IDX["wind"]] = (x.wind / 10.0) * d_out
+    f[IDX["coupling"]] = (x.tother - tin) if x.tother is not None else 0.0
+    f[IDX["boundary"]] = (x.tbound - tin) if x.tbound is not None else 0.0
+    for k in ("e", "s", "w", "n"):
+        f[IDX[f"solar_{k}"]] = x.solar.get(k, 0.0)
+    if x.hp:
+        for j, wj in enumerate(hat(x.tout, HP_KNOTS)):
+            f[IDX[f"hp_{int(HP_KNOTS[j])}"]] = x.hp * wj
+    f[IDX["aux"]] = x.aux
+    if x.cool:
+        for j, wj in enumerate(hat(x.tout, COOL_KNOTS)):
+            f[IDX[f"cool_{int(COOL_KNOTS[j])}"]] = x.cool * wj
+        f[IDX["cool_rh"]] = x.cool * (x.rh - 50.0) / 10.0
+    ang = 2 * math.pi * x.hour / 24
+    f[IDX["gain"]] = 1.0
+    f[IDX["gain_sin"]] = math.sin(ang)
+    f[IDX["gain_cos"]] = math.cos(ang)
+    return f
+
+
+def _dot(a: list[float], b: list[float]) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+def _matvec(m: list[list[float]], v: list[float]) -> list[float]:
+    return [_dot(row, v) for row in m]
+
+
+def _cholesky(m: list[list[float]]) -> list[list[float]]:
+    n = len(m)
+    low = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1):
+            s = m[i][j] - sum(low[i][k] * low[j][k] for k in range(j))
+            if i == j:
+                low[i][j] = math.sqrt(max(s, 1e-12))
+            else:
+                low[i][j] = s / low[j][j]
+    return low
+
+
+class ZoneModel:
+    """Recursive-least-squares thermal model for one zone."""
+
+    def __init__(
+        self,
+        prior: dict[str, tuple[float, float]] | None = None,
+        forgetting: float = 0.99983,   # ≈ 3-week memory at 5-minute updates
+        noise_std: float = 0.6,        # °F/hr, rate-estimate noise
+    ) -> None:
+        self.prior = {**DEFAULT_PRIOR, **(prior or {})}
+        self.lam = forgetting
+        self.theta = [self.prior[n][0] for n in FEATURES]
+        self.p_max = [(self.prior[n][1] / noise_std) ** 2 for n in FEATURES]
+        self.P = [[self.p_max[i] if i == j else 0.0 for j in range(DIM)] for i in range(DIM)]
+        self.noise_var = noise_std ** 2      # running residual variance estimate
+        self.updates = 0
+        self.rejected = 0
+        self.weight_sum = 0.0
+        self.hp_samples = 0.0
+        self.aux_samples = 0.0
+        self.cool_samples = 0.0
+        self.idle_samples = 0.0
+        self.rmse_1h: float | None = None
+        self.rmse_count = 0
+
+    # ---------------- learning ----------------
+
+    def rate(self, tin: float, x: Inputs, theta: list[float] | None = None) -> float:
+        return _dot(theta or self.theta, features(tin, x))
+
+    def update(self, tin: float, x: Inputs, observed_rate: float, weight: float = 1.0) -> bool:
+        """One RLS step. Returns False when the sample was rejected as an outlier."""
+        phi = features(tin, x)
+        resid = observed_rate - _dot(self.theta, phi)
+        if self.updates > 200 and abs(resid) > 4.0 * math.sqrt(self.noise_var):
+            self.rejected += 1
+            return False
+        p_phi = _matvec(self.P, phi)
+        denom = self.lam / max(weight, 1e-3) + _dot(phi, p_phi)
+        gain = [v / denom for v in p_phi]
+        self.theta = [t + g * resid for t, g in zip(self.theta, gain)]
+        # P = (P − K φᵀ P) / λ, kept symmetric
+        newp = [[(self.P[i][j] - gain[i] * p_phi[j]) / self.lam for j in range(DIM)] for i in range(DIM)]
+        for i in range(DIM):
+            for j in range(i):
+                s = 0.5 * (newp[i][j] + newp[j][i])
+                newp[i][j] = newp[j][i] = s
+        # Anti-windup: never let a variance exceed its prior; scale its row/column.
+        for i in range(DIM):
+            if newp[i][i] > self.p_max[i]:
+                scale = math.sqrt(self.p_max[i] / newp[i][i])
+                for j in range(DIM):
+                    newp[i][j] *= scale
+                    newp[j][i] *= scale
+        self.P = newp
+        self._project()
+        a = 0.01
+        self.noise_var = (1 - a) * self.noise_var + a * resid * resid
+        self.updates += 1
+        self.weight_sum += weight
+        if x.cool > 0.5:
+            self.cool_samples += weight
+        elif x.aux > 0.2:
+            self.aux_samples += weight
+        elif x.hp > 0.5:
+            self.hp_samples += weight
+        elif x.hp + x.cool + x.aux < 0.05:
+            self.idle_samples += weight
+        return True
+
+    def _project(self) -> None:
+        for n in _NONNEG:
+            i = IDX[n]
+            self.theta[i] = max(self.theta[i], 0.0)
+        for k in HP_KNOTS:
+            i = IDX[f"hp_{int(k)}"]
+            self.theta[i] = max(self.theta[i], _MIN_HP)
+        for k in COOL_KNOTS:
+            i = IDX[f"cool_{int(k)}"]
+            self.theta[i] = min(self.theta[i], _MAX_COOL)
+
+    def record_rmse(self, err: float) -> None:
+        a = 0.02 if self.rmse_count > 50 else 1.0 / (self.rmse_count + 1)
+        prev = self.rmse_1h ** 2 if self.rmse_1h is not None else err * err
+        self.rmse_1h = math.sqrt((1 - a) * prev + a * err * err)
+        self.rmse_count += 1
+
+    # ---------------- prediction ----------------
+
+    def free_float(self, x: Inputs) -> float | None:
+        """Temperature the zone settles at with HVAC off and inputs held."""
+        off = Inputs(**{**x.__dict__, "hp": 0.0, "aux": 0.0, "cool": 0.0})
+        # rate is linear in tin: rate = c0 + c1·tin. Solve rate = 0.
+        r0 = self.rate(0.0, off)
+        r1 = self.rate(1.0, off) - r0
+        if r1 >= -1e-6:
+            return None
+        t = -r0 / r1
+        # Equilibrium must sit between the coldest neighbour and a sun-warmed ceiling;
+        # anything else means the fit is not trustworthy yet.
+        refs = [v for v in (x.tout, x.tother, x.tbound) if v is not None]
+        if not refs or t < min(refs) - 5 or t > max(refs) + 35:
+            return None
+        return t
+
+    def simulate(self, tin: float, x: Inputs, minutes: int, theta: list[float] | None = None) -> float:
+        t = tin
+        for _ in range(minutes):
+            t += self.rate(t, x, theta) / 60.0
+        return t
+
+    def time_to(
+        self, tin: float, target: float, x: Inputs, max_minutes: int = 480,
+        theta: list[float] | None = None,
+    ) -> int | None:
+        """Minutes until tin crosses target with inputs held, or None if never."""
+        rising = target > tin
+        t = tin
+        for m in range(1, max_minutes + 1):
+            t += self.rate(t, x, theta) / 60.0
+            if (rising and t >= target) or (not rising and t <= target):
+                return m
+        return None
+
+    def time_to_with_spread(
+        self, tin: float, target: float, x: Inputs, max_minutes: int = 480,
+        draws: int = 40, seed: int = 0,
+    ) -> dict[str, Any]:
+        """Central estimate plus p10/p90 by sampling parameters from N(θ, σ²P)."""
+        central = self.time_to(tin, target, x, max_minutes)
+        low = _cholesky([[v * self.noise_var for v in row] for row in self.P])
+        rng = random.Random(seed)
+        results: list[float] = []
+        for _ in range(draws):
+            z = [rng.gauss(0, 1) for _ in range(DIM)]
+            th = [self.theta[i] + sum(low[i][k] * z[k] for k in range(i + 1)) for i in range(DIM)]
+            m = self.time_to(tin, target, x, max_minutes, th)
+            results.append(float(m) if m is not None else float("inf"))
+        results.sort()
+
+        def pct(p: float) -> float | None:
+            v = results[min(len(results) - 1, int(p * len(results)))]
+            return None if math.isinf(v) else v
+
+        return {"minutes": central, "p10": pct(0.1), "p90": pct(0.9)}
+
+    def sample_theta(self, rng: random.Random) -> list[float]:
+        low = _cholesky([[v * self.noise_var for v in row] for row in self.P])
+        z = [rng.gauss(0, 1) for _ in range(DIM)]
+        return [self.theta[i] + sum(low[i][k] * z[k] for k in range(i + 1)) for i in range(DIM)]
+
+    def param_std(self) -> list[float]:
+        return [math.sqrt(max(self.P[i][i] * self.noise_var, 0.0)) for i in range(DIM)]
+
+    # ---------------- persistence ----------------
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "theta": self.theta,
+            "P": self.P,
+            "noise_var": self.noise_var,
+            "updates": self.updates,
+            "rejected": self.rejected,
+            "weight_sum": self.weight_sum,
+            "hp_samples": self.hp_samples,
+            "aux_samples": self.aux_samples,
+            "cool_samples": self.cool_samples,
+            "idle_samples": self.idle_samples,
+            "rmse_1h": self.rmse_1h,
+            "rmse_count": self.rmse_count,
+            "features": list(FEATURES),
+        }
+
+    def load_dict(self, data: dict[str, Any]) -> None:
+        if data.get("features") != list(FEATURES):
+            return  # feature layout changed; start from priors
+        self.theta = data["theta"]
+        self.P = data["P"]
+        for key in ("noise_var", "updates", "rejected", "weight_sum", "hp_samples",
+                    "aux_samples", "cool_samples", "idle_samples", "rmse_1h", "rmse_count"):
+            if key in data:
+                setattr(self, key, data[key])
+
+    def named_params(self) -> dict[str, float]:
+        return {n: round(self.theta[i], 4) for i, n in enumerate(FEATURES)}
+
+
+# ---------------- multi-zone simulation ----------------
+#
+# The Beach stairwell is open top to bottom, so a recovery on one floor drags
+# on (or helps) the other. Predictions therefore step every zone together and
+# feed each zone the others' simulated temperatures as Tother.
+
+
+def joint_simulate(
+    models: dict[str, ZoneModel],
+    tins: dict[str, float],
+    inputs: dict[str, Inputs],
+    minutes: int,
+    thetas: dict[str, list[float]] | None = None,
+    stop: tuple[str, float] | None = None,
+) -> tuple[dict[str, float], int | None]:
+    """Step all zones together for up to `minutes`.
+
+    Returns (final temperatures, minute at which zone `stop[0]` crossed
+    `stop[1]`, or None).
+    """
+    temps = dict(tins)
+    hit: int | None = None
+    rising = None
+    if stop is not None:
+        rising = stop[1] > temps[stop[0]]
+    for m in range(1, minutes + 1):
+        new = {}
+        for z, model in models.items():
+            others = [temps[o] for o in models if o != z]
+            x = inputs[z]
+            if others:
+                x = Inputs(**{**x.__dict__, "tother": sum(others) / len(others)})
+            th = thetas.get(z) if thetas else None
+            new[z] = temps[z] + model.rate(temps[z], x, th) / 60.0
+        temps = new
+        if stop is not None and hit is None:
+            t = temps[stop[0]]
+            if (rising and t >= stop[1]) or (not rising and t <= stop[1]):
+                hit = m
+                break
+    return temps, hit
+
+
+def joint_time_to(
+    models: dict[str, ZoneModel],
+    tins: dict[str, float],
+    inputs: dict[str, Inputs],
+    zone: str,
+    target: float,
+    max_minutes: int = 480,
+    draws: int = 30,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Minutes for `zone` to reach `target`, with p10/p90 from parameter draws."""
+    _, central = joint_simulate(models, tins, inputs, max_minutes, stop=(zone, target))
+    rng = random.Random(seed)
+    res: list[float] = []
+    for _ in range(draws):
+        thetas = {z: m.sample_theta(rng) for z, m in models.items()}
+        _, hit = joint_simulate(models, tins, inputs, max_minutes, thetas, stop=(zone, target))
+        res.append(float(hit) if hit is not None else math.inf)
+    res.sort()
+
+    def pct(p: float) -> float | None:
+        if not res:
+            return None
+        v = res[min(len(res) - 1, int(p * len(res)))]
+        return None if math.isinf(v) else v
+
+    return {"minutes": central, "p10": pct(0.1), "p90": pct(0.9)}

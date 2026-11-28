@@ -1,0 +1,13 @@
+{
+  "domain": "thermal_model",
+  "name": "Thermal Model",
+  "codeowners": ["@RICKxxROLLING"],
+  "config_flow": true,
+  "dependencies": ["recorder"],
+  "documentation": "https://github.com/RICKxxROLLING/hass-thermal-model",
+  "integration_type": "service",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/RICKxxROLLING/hass-thermal-model/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}
