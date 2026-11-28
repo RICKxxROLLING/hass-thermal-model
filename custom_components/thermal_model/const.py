@@ -43,6 +43,7 @@ CONF_HUMIDITY = "humidity"
 CONF_BOUNDARY = "boundary_temperature"        # e.g. garage/basement next to the zone
 CONF_SOLAR_PRIOR = "solar_prior"              # e/s/w/n relative window weights
 CONF_SCHEDULE_KEY = "schedule_key"            # floor key in the hvac_* schedule helpers
+CONF_ROOMS = "rooms"                          # [{name, temperature, occupancy, role, sleepers, motion_bedroom}]
 
 BEACH_DEFAULTS = {
     CONF_OUTDOOR_TEMP: "sensor.weather_station_temperature",
@@ -74,6 +75,14 @@ BEACH_DEFAULTS = {
             CONF_BOUNDARY: None,
             # 3rd floor: heavy east glazing, vaulted 9→14 ft, roof exposure
             CONF_SOLAR_PRIOR: {"e": 1.2, "s": 0.6, "w": 0.6, "n": 0.15},
+            CONF_ROOMS: [
+                {"name": "Thermostat (landing)", "temperature": "sensor.upstairs_temperature",
+                 "occupancy": "binary_sensor.upstairs_occupancy", "role": "thermostat"},
+                {"name": "Kitchen", "temperature": "sensor.kitchen_temperature_2",
+                 "occupancy": "binary_sensor.kitchen_occupancy_2"},
+                {"name": "Primary Bedroom", "temperature": "sensor.primary_bedroom_temperature",
+                 "occupancy": "binary_sensor.primary_bedroom_occupancy", "sleepers": ["Heather", "Steve"]},
+            ],
         },
         {
             CONF_NAME: "Downstairs",
@@ -85,6 +94,18 @@ BEACH_DEFAULTS = {
             # 1st-floor garage / pump room side
             CONF_BOUNDARY: "sensor.basement_temperature_2",
             CONF_SOLAR_PRIOR: {"e": 0.8, "s": 0.4, "w": 0.4, "n": 0.15},
+            CONF_ROOMS: [
+                {"name": "Thermostat (hall)", "temperature": "sensor.downstairs_temperature",
+                 "occupancy": "binary_sensor.downstairs_occupancy", "role": "thermostat"},
+                {"name": "Alex Bedroom", "temperature": "sensor.h8n2_temperature",
+                 "occupancy": "binary_sensor.h8n2_occupancy", "motion_bedroom": True},
+                {"name": "Office", "temperature": "sensor.office_temperature",
+                 "occupancy": "binary_sensor.office_occupancy"},
+                {"name": "Riley Bedroom", "temperature": "sensor.riley_bedroom_temperature",
+                 "occupancy": "binary_sensor.riley_bedroom_occupancy", "sleepers": ["Riley"]},
+                {"name": "Basement", "temperature": "sensor.basement_temperature",
+                 "occupancy": "binary_sensor.basement_occupancy", "role": "boundary"},
+            ],
         },
     ],
 }

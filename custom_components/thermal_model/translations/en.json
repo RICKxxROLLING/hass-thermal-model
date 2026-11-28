@@ -103,6 +103,12 @@
       },
       "return_home": {
         "name": "Return home"
+      },
+      "comfort_temperature": {
+        "name": "Priority comfort temperature"
+      },
+      "priority_shift": {
+        "name": "Priority setpoint shift"
       }
     },
     "binary_sensor": {

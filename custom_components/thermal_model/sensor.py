@@ -132,6 +132,23 @@ SENSORS: tuple[ThermalSensorDescription, ...] = (
         },
     ),
     ThermalSensorDescription(
+        key="comfort_temperature", translation_key="comfort_temperature",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
+        state_class=SensorStateClass.MEASUREMENT, suggested_display_precision=1,
+        value=lambda z: (z.get("priority") or {}).get("comfort"),
+        attrs=lambda z: {k: v for k, v in (z.get("priority") or {}).items()
+                         if k in ("comfort_in_1_hour", "ecobee_average", "regime", "block", "home", "mode", "rooms")},
+    ),
+    ThermalSensorDescription(
+        key="priority_shift", translation_key="priority_shift",
+        native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
+        state_class=SensorStateClass.MEASUREMENT, suggested_display_precision=1,
+        value=lambda z: (z.get("priority") or {}).get("shift"),
+        attrs=lambda z: {k: (z.get("priority") or {}).get(k)
+                         for k in ("setpoint_now", "setpoint_would_be", "regime", "comfort", "ecobee_average")},
+    ),
+    ThermalSensorDescription(
         key="model_rmse", translation_key="model_rmse",
         native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
         state_class=SensorStateClass.MEASUREMENT, suggested_display_precision=2,
@@ -179,7 +196,7 @@ class ThermalSensor(CoordinatorEntity[ThermalCoordinator], SensorEntity):
     _attr_has_entity_name = True
     # Learned parameters change every 5 minutes; keep them out of the recorder.
     _unrecorded_attributes = frozenset({
-        "params", "samples", "path", "path_stage", "outdoor_path", "last", "running",
+        "params", "samples", "path", "path_stage", "outdoor_path", "last", "running", "rooms",
     })
     entity_description: ThermalSensorDescription
 

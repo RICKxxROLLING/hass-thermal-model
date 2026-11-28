@@ -51,6 +51,23 @@ On first setup it replays the recorder's history (default 10 days) to bootstrap.
 | `sensor.thermal_model_<zone>_recommended_setback` | Deepest safe setback given the notice time |
 | `binary_sensor.thermal_model_<zone>_would_recover_for_return_now` | Shadow signal |
 
+## Room priority (v0.3.5, shadow)
+
+Each zone lists its rooms (`rooms` in the zone config): temperature sensor, occupancy
+sensor, a role (`comfort`, `thermostat` or `boundary`), and who sleeps there
+(`sleepers`) or whether the bedroom is detected by motion (`motion_bedroom`).
+
+- **Sleep block:** bedrooms whose sleeper is home, or a motion bedroom with motion in the
+  last 12 h, get weight 3; other rooms 0.25.
+- **Other blocks:** rooms occupied in the last 30 min get 3, living spaces 1, empty bedrooms 0.25.
+- **Nobody home:** plain average. Thermostat and boundary sensors are reported but never weighted.
+
+`sensor.thermal_model_<zone>_priority_comfort_temperature` is the weighted temperature
+(per-room weights, reasons, learned per-mode offsets and 1-hour predictions in `rooms`).
+`sensor.thermal_model_<zone>_priority_setpoint_shift` is how far both setpoints would move
+(ecobee average − comfort, ±3 °F, 0.3 °F deadband, 0.5 °F steps). Nothing is sent to the
+thermostats.
+
 ## Services
 - `thermal_model.predict`: `zone`, `target`, `mode` (heat / heat_aux / cool / off), optional `other_zones_mode` and `max_minutes`. Returns minutes with p10/p90.
 - `thermal_model.backfill`: replays N days of recorder history.

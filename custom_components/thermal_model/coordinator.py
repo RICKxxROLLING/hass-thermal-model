@@ -39,10 +39,15 @@ from .const import (
     CONF_FLIGHT_CALENDARS, CONF_LANDING_BUFFER, CONF_PEOPLE, FR24_ADD, FR24_TRACK_WITHIN_HOURS,
     FR24_TRACKED, HUMIDITY_GUARD_RH, SCHED_AWAY_COOL, SCHED_AWAY_HEAT,
 )
+from .const import CONF_ROOMS
 from .eta import Eta, Flight, Person, apply_tracking, flights_from_events, haversine_km, house_eta, normalise_flight
 from .forecast import Forecast, hour_of
 from .model import Inputs, Setpoint, ZoneModel, joint_simulate, joint_time_to, thermostat_path
 from .scorecard import Scorecard, old_linear_minutes
+from .rooms import (
+    ROLE_COMFORT, OCCUPIED_RECENT_MIN, Room, RoomOffsets, RoomReading, comfort_temperature,
+    room_weights, setpoint_shift,
+)
 from .solar import facade_irradiance, sun_position
 from .windows import Sample, build_window, replay_error
 
@@ -110,7 +115,15 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.cfg.setdefault(CONF_OPENINGS, [])
         for key in (CONF_PEOPLE, CONF_AIRPORT_DRIVE, CONF_FLIGHT_CALENDARS, CONF_AIRPORTS, CONF_LANDING_BUFFER):
             self.cfg.setdefault(key, BEACH_DEFAULTS[key])
-        self.zones: list[dict[str, Any]] = self.cfg[CONF_ZONES]
+        self.zones: list[dict[str, Any]] = [dict(z) for z in self.cfg[CONF_ZONES]]
+        defaults = {d[CONF_NAME]: d for d in BEACH_DEFAULTS[CONF_ZONES]}
+        for z in self.zones:
+            z.setdefault(CONF_ROOMS, (defaults.get(z[CONF_NAME]) or {}).get(CONF_ROOMS, []))
+        self.rooms: dict[str, list[Room]] = {
+            z[CONF_NAME]: [Room.from_dict(r) for r in z[CONF_ROOMS]] for z in self.zones
+        }
+        self.room_offsets: dict[str, RoomOffsets] = {z[CONF_NAME]: RoomOffsets() for z in self.zones}
+        self.room_last_seen: dict[str, float] = {}
         self.models: dict[str, ZoneModel] = {}
         for z in self.zones:
             prior = dict(ZONE_PRIORS.get(z[CONF_NAME], {}))
@@ -151,6 +164,10 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.backfill_summary = data.get("backfill_summary", {})
         self.scorecard.load_dict(data.get("scorecard"))
         self.manual_flight = data.get("manual_flight") or self.manual_flight
+        for name, od in (data.get("room_offsets") or {}).items():
+            if name in self.room_offsets:
+                self.room_offsets[name].load_dict(od)
+        self.room_last_seen = dict(data.get("room_last_seen") or {})
 
     def _store_data(self) -> dict[str, Any]:
         return {
@@ -159,6 +176,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "backfill_summary": self.backfill_summary,
             "scorecard": self.scorecard.to_dict(),
             "manual_flight": self.manual_flight,
+            "room_offsets": {n: o.to_dict() for n, o in self.room_offsets.items()},
+            "room_last_seen": self.room_last_seen,
         }
 
     async def async_save(self) -> None:
@@ -265,9 +284,103 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     outputs[name]["scorecard"] = self.scorecard.stats(name)
         else:
             outputs = self.data
+        outputs = dict(outputs)
+        for name, pr in self._room_priority(samples, outputs).items():
+            outputs[name] = {**outputs.get(name, {}), "priority": pr}
         if time.monotonic() - self._last_save > SAVE_EVERY_MINUTES * 60:
             await self.async_save()
         return outputs
+
+    # ---------------- room priority (Phase 3.5, shadow) ----------------
+
+    def _room_priority(self, samples: dict[str, Sample], outputs: dict[str, Any]) -> dict[str, Any]:
+        """Weighted comfort temperature per zone and the setpoint shift it implies."""
+        now = dt_util.utcnow().timestamp()
+        readings: dict[str, dict[str, RoomReading]] = {}
+        for zone, rooms in self.rooms.items():
+            readings[zone] = {}
+            for r in rooms:
+                occ = self._state(r.occupancy)
+                on = occ is not None and occ.state == "on"
+                if on:
+                    self.room_last_seen[r.occupancy] = now
+                readings[zone][r.name] = RoomReading(
+                    temp=self._value(r.temperature), occupied=on,
+                    last_seen=self.room_last_seen.get(r.occupancy) if r.occupancy else None)
+        home = {p.name for p in self._people() if p.home}
+        recent = any(
+            rd.last_seen is not None and now - rd.last_seen <= OCCUPIED_RECENT_MIN * 60
+            for zr in readings.values() for rd in zr.values()
+        )
+        anyone_home = bool(home) or recent
+        block = (self.schedule or {}).get("block")
+
+        out: dict[str, Any] = {}
+        for z in self.zones:
+            zone = z[CONF_NAME]
+            s = samples.get(zone)
+            zone_t = s.tin if s is not None else None
+            mode = ("heat" if s is not None and (s.hp > 0 or s.aux > 0)
+                    else "cool" if s is not None and s.cool > 0 else "idle")
+            offs = self.room_offsets[zone]
+            for r in self.rooms[zone]:
+                offs.update(r.name, mode, readings[zone][r.name].temp, zone_t)
+
+            weights, reasons, regime = room_weights(
+                self.rooms[zone], readings[zone], now, block, home, anyone_home)
+            comfort = comfort_temperature(weights, readings[zone])
+            shift = setpoint_shift(zone_t, comfort)
+            total = sum(weights.values()) or 1.0
+
+            t60 = (outputs.get(zone) or {}).get("temp_in_60")
+            rooms_attr: dict[str, Any] = {}
+            comfort_60_num = 0.0
+            comfort_60_ok = t60 is not None and bool(weights)
+            for r in self.rooms[zone]:
+                rd = readings[zone][r.name]
+                o_now = offs.get(r.name, mode)
+                pred = (t60 + o_now) if (t60 is not None and o_now is not None) else None
+                if r.name in weights:
+                    if pred is None:
+                        comfort_60_ok = False
+                    else:
+                        comfort_60_num += weights[r.name] * pred
+                rooms_attr[r.name] = {
+                    "temperature": rd.temp,
+                    "role": r.role,
+                    "weight": round(weights[r.name] / total, 3) if r.name in weights else 0.0,
+                    "why": reasons.get(r.name, r.role if r.role != ROLE_COMFORT else "no reading"),
+                    "occupied": rd.occupied,
+                    "last_seen": (dt_util.utc_from_timestamp(rd.last_seen).isoformat()
+                                  if rd.last_seen else None),
+                    "offset": {m: (round(v, 2) if (v := offs.get(r.name, m)) is not None else None)
+                               for m in offs.MODES},
+                    "in_1_hour": round(pred, 1) if pred is not None else None,
+                }
+
+            zs = ((self.schedule or {}).get("zones") or {}).get(zone, {})
+            def moved(v: float | None) -> float | None:
+                return round(v + shift, 1) if v is not None else None
+            out[zone] = {
+                "comfort": round(comfort, 2) if comfort is not None else None,
+                "comfort_in_1_hour": round(comfort_60_num / total, 2) if comfort_60_ok else None,
+                "ecobee_average": zone_t,
+                "shift": shift,
+                "regime": regime,
+                "block": block,
+                "home": sorted(home),
+                "mode": mode,
+                "setpoint_now": {
+                    "heat": zs.get("cur_low") if zs.get("cur_low") is not None
+                    else zs.get("cur_temp") if zs.get("mode") == "heat" else None,
+                    "cool": zs.get("cur_high") if zs.get("cur_high") is not None
+                    else zs.get("cur_temp") if zs.get("mode") == "cool" else None,
+                },
+                "rooms": rooms_attr,
+            }
+            sp = out[zone]["setpoint_now"]
+            out[zone]["setpoint_would_be"] = {"heat": moved(sp["heat"]), "cool": moved(sp["cool"])}
+        return out
 
     # ---------------- forecast ----------------
 
