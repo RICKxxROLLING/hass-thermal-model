@@ -144,6 +144,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.live: dict[str, bool] = {"heat": False, "cool": False}
         self.released_away: dict[str, float] = {}     # zone → ETA epoch the model lifted away for
         self.control_log: list[dict[str, Any]] = []
+        self._run_start: dict[str, tuple[float, float | None]] = {}
         self.models: dict[str, ZoneModel] = {}
         for z in self.zones:
             prior = dict(ZONE_PRIORS.get(z[CONF_NAME], {}))
@@ -859,9 +860,15 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if mode in ("heat", "cool") and target is not None and s.tin is not None:
                 need = (target - s.tin) if mode == "heat" else (s.tin - target)
                 old = self._old_prediction(z, mode, need)
+            if running and not was_running:
+                self._run_start[name] = (s.t, s.tin)
+            elif not running:
+                self._run_start.pop(name, None)
+            rs = self._run_start.get(name)
             before = name in self.scorecard.active
             self.scorecard.observe(name, s.t, s.tin, running, s.aux > 0.5, mode, target,
-                                   was_running, old)
+                                   was_running, old,
+                                   run_start=rs[0] if rs else None, tin_at_start=rs[1] if rs else None)
             if not before and name in self.scorecard.active:
                 started = True
         return started
