@@ -42,6 +42,20 @@ def set_beach_states(hass: HomeAssistant, up=64.0, down=63.0, up_running="heatPu
         "current_temperature": up, "temperature": 69, "equipment_running": up_running})
     hass.states.async_set("climate.downstairs_2", "heat", {
         "current_temperature": down, "temperature": 68, "equipment_running": down_running})
+    end = (dt_util.now() + timedelta(minutes=90)).isoformat()
+    hass.states.async_set("binary_sensor.hvac_block_day", "on", {"before": end})
+    for b in ("wake", "evening", "sleep"):
+        hass.states.async_set(f"binary_sensor.hvac_block_{b}", "off", {"before": end})
+    for floor in ("upstairs", "downstairs"):
+        hass.states.async_set(f"input_number.hvac_{floor}_cool_evening", "70")
+        hass.states.async_set(f"input_number.hvac_{floor}_rate_heat_slope", "0.097")
+        hass.states.async_set(f"input_number.hvac_{floor}_rate_heat_intercept", "-0.062")
+        hass.states.async_set(f"input_boolean.hvac_{floor}_away", "off")
+        hass.states.async_set(f"input_boolean.hvac_{floor}_manual_active", "off")
+        hass.states.async_set(f"sensor.hvac_{floor}_time_to_evening", "120")
+    hass.states.async_set("input_boolean.hvac_hold", "off")
+    hass.states.async_set("input_number.hvac_max_recovery_minutes", "150")
+    hass.states.async_set("sensor.hvac_outdoor_reference", str(tout))
 
 
 async def test_config_flow_creates_beach_entry(hass: HomeAssistant) -> None:
@@ -57,18 +71,18 @@ async def test_config_flow_creates_beach_entry(hass: HomeAssistant) -> None:
     assert result["step_id"] == "zone"
     z = BEACH_DEFAULTS["zones"][0]
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {
-        k: v for k, v in z.items() if k not in ("name", "solar_prior") and v})
+        k: v for k, v in z.items() if k not in ("name", "solar_prior", "schedule_key") and v})
     assert result["step_id"] == "zone"
     z = BEACH_DEFAULTS["zones"][1]
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {
-        k: v for k, v in z.items() if k not in ("name", "solar_prior") and v})
+        k: v for k, v in z.items() if k not in ("name", "solar_prior", "schedule_key") and v})
     assert result["type"] == "create_entry"
     assert result["data"]["zones"][1]["boundary_temperature"] == "sensor.basement_temperature_2"
     await hass.async_block_till_done()
 
 
 async def test_setup_entities_predict_and_backfill(hass: HomeAssistant) -> None:
-    set_beach_states(hass)
+    set_beach_states(hass, up_running="")
     entry = MockConfigEntry(domain=DOMAIN, data=BEACH_DEFAULTS, unique_id=DOMAIN)
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
@@ -76,7 +90,7 @@ async def test_setup_entities_predict_and_backfill(hass: HomeAssistant) -> None:
 
     stage = hass.states.get("sensor.thermal_model_upstairs_hvac_stage")
     assert stage is not None, sorted(s for s in hass.states.async_entity_ids() if "thermal" in s)
-    assert stage.state == "heat_pump"
+    assert stage.state == "idle"
     assert hass.states.get("sensor.thermal_model_downstairs_hvac_stage").state == "idle"
 
     # Run 30 simulated minutes of 1-minute ticks
@@ -110,6 +124,19 @@ async def test_setup_entities_predict_and_backfill(hass: HomeAssistant) -> None:
                                           blocking=True, return_response=True)
     print("backfill", resp)
     assert "Upstairs" in resp
+
+    lead = hass.states.get("sensor.thermal_model_upstairs_lead_for_next_block")
+    print("next block lead", lead.state, dict(lead.attributes))
+    assert lead.attributes["next_block"] == "evening" and lead.attributes["target"] == 70
+    ws = hass.states.get("binary_sensor.thermal_model_upstairs_would_pre_condition_now")
+    print("would start", ws.state, dict(ws.attributes))
+    assert ws.state in ("on", "off")
+    path = hass.states.get("sensor.thermal_model_upstairs_predicted_temperature_in_3_hours")
+    print("path", path.state, len(path.attributes["path"]), path.attributes["runtime_minutes"])
+    assert len(path.attributes["path"]) == 49
+    sc = hass.states.get("sensor.thermal_model_upstairs_recovery_prediction_error")
+    print("scorecard", dict(sc.attributes))
+    assert sc.attributes["running"] is not None        # a recovery started during the test run
 
     # Never touched a thermostat
     assert hass.states.get("climate.upstairs").attributes["temperature"] == 69

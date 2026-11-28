@@ -363,15 +363,40 @@ class ZoneModel:
 # The Beach stairwell is open top to bottom, so a recovery on one floor drags
 # on (or helps) the other. Predictions therefore step every zone together and
 # feed each zone the others' simulated temperatures as Tother.
+#
+# `inputs` may be a fixed {zone: Inputs} or a callable minute -> {zone: Inputs}
+# for forecast-driven runs; a callable is re-evaluated every `refresh` minutes.
+
+from collections.abc import Callable
+
+InputsLike = dict[str, "Inputs"] | Callable[[int], dict[str, "Inputs"]]
+
+
+def _inputs_at(inputs: InputsLike, minute: int, cache: dict) -> dict[str, Inputs]:
+    if not callable(inputs):
+        return inputs
+    key = minute // cache.setdefault("_refresh", 10)
+    if cache.get("_key") != key:
+        cache["_key"] = key
+        cache["_val"] = inputs(minute)
+    return cache["_val"]
+
+
+def _with_other(models: dict[str, ZoneModel], temps: dict[str, float], z: str, x: Inputs) -> Inputs:
+    others = [temps[o] for o in models if o != z]
+    if not others:
+        return x
+    return Inputs(**{**x.__dict__, "tother": sum(others) / len(others)})
 
 
 def joint_simulate(
     models: dict[str, ZoneModel],
     tins: dict[str, float],
-    inputs: dict[str, Inputs],
+    inputs: InputsLike,
     minutes: int,
     thetas: dict[str, list[float]] | None = None,
     stop: tuple[str, float] | None = None,
+    refresh: int = 10,
 ) -> tuple[dict[str, float], int | None]:
     """Step all zones together for up to `minutes`.
 
@@ -381,15 +406,14 @@ def joint_simulate(
     temps = dict(tins)
     hit: int | None = None
     rising = None
+    cache: dict = {"_refresh": refresh}
     if stop is not None:
         rising = stop[1] > temps[stop[0]]
     for m in range(1, minutes + 1):
+        xs = _inputs_at(inputs, m - 1, cache)
         new = {}
         for z, model in models.items():
-            others = [temps[o] for o in models if o != z]
-            x = inputs[z]
-            if others:
-                x = Inputs(**{**x.__dict__, "tother": sum(others) / len(others)})
+            x = _with_other(models, temps, z, xs[z])
             th = thetas.get(z) if thetas else None
             new[z] = temps[z] + model.rate(temps[z], x, th) / 60.0
         temps = new
@@ -404,7 +428,7 @@ def joint_simulate(
 def joint_time_to(
     models: dict[str, ZoneModel],
     tins: dict[str, float],
-    inputs: dict[str, Inputs],
+    inputs: InputsLike,
     zone: str,
     target: float,
     max_minutes: int = 480,
@@ -428,3 +452,74 @@ def joint_time_to(
         return None if math.isinf(v) else v
 
     return {"minutes": central, "p10": pct(0.1), "p90": pct(0.9)}
+
+
+@dataclass
+class Setpoint:
+    """What a thermostat is asked to do from minute `start` onward."""
+
+    start: int
+    mode: str              # heat / cool / heat_cool / off
+    low: float | None = None
+    high: float | None = None
+    aux: bool = False      # allow aux strips while heating
+
+
+def thermostat_path(
+    models: dict[str, ZoneModel],
+    tins: dict[str, float],
+    inputs: InputsLike,
+    plans: dict[str, list[Setpoint]],
+    minutes: int,
+    every: int = 10,
+    hysteresis: float = 0.5,
+    refresh: int = 10,
+) -> dict[str, Any]:
+    """Simulate every zone under its thermostat plan with simple on/off control.
+
+    Returns per-zone [minute, temperature, stage] samples every `every`
+    minutes and minutes of runtime per stage.
+    """
+    temps = dict(tins)
+    calling = {z: None for z in models}  # None / "heat" / "cool"
+    path = {z: [[0, round(temps[z], 2), "idle"]] for z in models}
+    runtime = {z: {"heat": 0, "cool": 0} for z in models}
+    cache: dict = {"_refresh": refresh}
+    for m in range(1, minutes + 1):
+        xs = _inputs_at(inputs, m - 1, cache)
+        new = {}
+        for z, model in models.items():
+            sp = None
+            for p in plans.get(z, []):
+                if p.start <= m - 1:
+                    sp = p
+            t = temps[z]
+            call = calling[z]
+            if sp is None or sp.mode == "off":
+                call = None
+            else:
+                lo = sp.low if sp.mode in ("heat", "heat_cool") else None
+                hi = sp.high if sp.mode in ("cool", "heat_cool") else None
+                if call == "heat" and (lo is None or t >= lo + hysteresis):
+                    call = None
+                if call == "cool" and (hi is None or t <= hi - hysteresis):
+                    call = None
+                if call is None:
+                    if lo is not None and t <= lo - hysteresis:
+                        call = "heat"
+                    elif hi is not None and t >= hi + hysteresis:
+                        call = "cool"
+            calling[z] = call
+            x = _with_other(models, temps, z, xs[z])
+            x = Inputs(**{**x.__dict__,
+                          "hp": 1.0 if call == "heat" else 0.0,
+                          "aux": 1.0 if call == "heat" and sp is not None and sp.aux else 0.0,
+                          "cool": 1.0 if call == "cool" else 0.0})
+            if call:
+                runtime[z][call] += 1
+            new[z] = t + model.rate(t, x) / 60.0
+        temps = new
+        if m % every == 0:
+            for z in models:
+                path[z].append([m, round(temps[z], 2), calling[z] or "idle"])
+    return {"path": path, "runtime": runtime}

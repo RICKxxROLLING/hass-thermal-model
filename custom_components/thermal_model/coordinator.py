@@ -20,14 +20,23 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
+from homeassistant.exceptions import HomeAssistantError, TemplateError
+from homeassistant.helpers.template import Template
+
 from .const import (
+    BEACH_DEFAULTS, BLOCKS, CONF_FORECAST, CONF_OPENINGS, CONF_SCHEDULE_KEY, FORECAST_REFRESH_MINUTES,
+    NEXT_BLOCK, OLD_LEAD, OLD_OUTDOOR, OLD_RATE, OLD_RECOVERING, PATH_EVERY, PATH_MINUTES,
+    SCHED_AUTO_BAND, SCHED_AWAY, SCHED_BLOCK, SCHED_HOLD, SCHED_MANUAL, SCHED_MAX_LEAD,
+    SCHED_SETPOINT, SCORECARD_KEEP, SCORECARD_MAX_MINUTES, SCORECARD_MIN_GAP,
     BACKFILL_DAYS, BUFFER_MINUTES, CONF_BOUNDARY, CONF_CONTROL_CLIMATE,
     CONF_EQUIPMENT_CLIMATE, CONF_HISTORY_TEMPERATURE, CONF_HUMIDITY, CONF_IRRADIANCE,
     CONF_NAME, CONF_OUTDOOR_TEMP, CONF_SOLAR_PRIOR, CONF_TEMPERATURE, CONF_WIND,
     CONF_ZONES, DOMAIN, LEARN_EVERY_MINUTES, READY_MAX_RMSE, READY_MIN_MODE_SAMPLES, READY_MIN_UPDATES,
     SAMPLE_SECONDS, SAVE_EVERY_MINUTES, STORAGE_VERSION, WINDOW_MINUTES, ZONE_PRIORS,
 )
-from .model import Inputs, ZoneModel, joint_simulate, joint_time_to
+from .forecast import Forecast, hour_of
+from .model import Inputs, Setpoint, ZoneModel, joint_simulate, joint_time_to, thermostat_path
+from .scorecard import Scorecard, old_linear_minutes
 from .solar import facade_irradiance, sun_position
 from .windows import Sample, build_window, replay_error
 
@@ -90,6 +99,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             update_interval=timedelta(seconds=SAMPLE_SECONDS),
         )
         self.cfg = {**entry.data, **entry.options}
+        # Entries created before v0.2 have no forecast key; give them the Beach default.
+        self.cfg.setdefault(CONF_FORECAST, BEACH_DEFAULTS[CONF_FORECAST])
+        self.cfg.setdefault(CONF_OPENINGS, [])
         self.zones: list[dict[str, Any]] = self.cfg[CONF_ZONES]
         self.models: dict[str, ZoneModel] = {}
         for z in self.zones:
@@ -107,6 +119,12 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._tick = 0
         self._last_save = time.monotonic()
         self._outputs_dirty = True
+        self.forecast_raw: list[dict] | None = None
+        self._forecast_at = 0.0
+        self._last_ghi: float | None = None
+        self.schedule: dict[str, Any] = {}
+        self.scorecard = Scorecard(keep=SCORECARD_KEEP, min_gap=SCORECARD_MIN_GAP,
+                                   max_minutes=SCORECARD_MAX_MINUTES)
 
     # ---------------- persistence ----------------
 
@@ -117,12 +135,14 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.models[name].load_dict(mdata)
         self.backfilled_at = data.get("backfilled_at")
         self.backfill_summary = data.get("backfill_summary", {})
+        self.scorecard.load_dict(data.get("scorecard"))
 
     def _store_data(self) -> dict[str, Any]:
         return {
             "models": {n: m.to_dict() for n, m in self.models.items()},
             "backfilled_at": self.backfilled_at,
             "backfill_summary": self.backfill_summary,
+            "scorecard": self.scorecard.to_dict(),
         }
 
     async def async_save(self) -> None:
@@ -161,9 +181,14 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         tout = self._value(self.cfg.get(CONF_OUTDOOR_TEMP))
         wind = self._value(self.cfg.get(CONF_WIND)) or 0.0
         ghi = self._value(self.cfg.get(CONF_IRRADIANCE)) or 0.0
+        self._last_ghi = ghi
         az, el = sun_position(now, self.hass.config.latitude, self.hass.config.longitude)
         solar = facade_irradiance(ghi, az, el)
         tins = {z[CONF_NAME]: self._zone_tin(z) for z in self.zones}
+        opened = any(
+            (st := self._state(e)) is not None and st.state == "on"
+            for e in (self.cfg.get(CONF_OPENINGS) or [])
+        )
         out: dict[str, Sample] = {}
         for z in self.zones:
             name = z[CONF_NAME]
@@ -177,6 +202,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 tbound=self._value(z.get(CONF_BOUNDARY)),
                 solar=solar, hp=hp, aux=aux, cool=cool,
                 rh=self._value(z.get(CONF_HUMIDITY)), hour=hour, aux_known=aux_known,
+                excluded=opened,
             )
         return out
 
@@ -184,10 +210,12 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_update_data(self) -> dict[str, Any]:
         samples = self._sample_now()
+        prev = {n: (buf[-1] if buf else None) for n, buf in self.buffers.items()}
         for name, s in samples.items():
             self.buffers[name].append(s)
         self._tick += 1
-        if self._tick % LEARN_EVERY_MINUTES == 0 and not self.backfill_running:
+        learn_tick = self._tick % LEARN_EVERY_MINUTES == 0
+        if learn_tick and not self.backfill_running:
             for name, buf in self.buffers.items():
                 model = self.models[name]
                 w = build_window(list(buf), WINDOW_MINUTES)
@@ -197,14 +225,141 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 err = replay_error(model, list(buf), 60)
                 if err is not None:
                     model.record_rmse(err)
-        if self.data is None or self._outputs_dirty or self._tick % LEARN_EVERY_MINUTES == 0:
+
+        new_recovery = self._observe_scorecard(samples, prev)
+
+        if time.monotonic() - self._forecast_at > FORECAST_REFRESH_MINUTES * 60 or self.forecast_raw is None:
+            await self._refresh_forecast()
+
+        if self.data is None or self._outputs_dirty or learn_tick or new_recovery:
             self._outputs_dirty = False
-            outputs = await self.hass.async_add_executor_job(self._compute_outputs, samples)
+            self.schedule = self._read_schedule()
+            outputs = await self.hass.async_add_executor_job(self._compute_outputs, samples, self.schedule)
+            for z in self.zones:
+                zo = outputs.get(z[CONF_NAME], {})
+                self.scorecard.fill_new_prediction(
+                    z[CONF_NAME], zo.get("time_to_target"), zo.get("time_to_target_p90"))
+            for name in self.models:
+                if name in outputs:
+                    outputs[name]["scorecard"] = self.scorecard.stats(name)
         else:
             outputs = self.data
         if time.monotonic() - self._last_save > SAVE_EVERY_MINUTES * 60:
             await self.async_save()
         return outputs
+
+    # ---------------- forecast ----------------
+
+    async def _refresh_forecast(self) -> None:
+        entity = self.cfg.get(CONF_FORECAST)
+        self._forecast_at = time.monotonic()
+        if not entity or self.hass.states.get(entity) is None:
+            return
+        try:
+            resp = await self.hass.services.async_call(
+                "weather", "get_forecasts", {"entity_id": entity, "type": "hourly"},
+                blocking=True, return_response=True,
+            )
+        except (HomeAssistantError, ValueError) as err:
+            _LOGGER.debug("Forecast fetch failed: %s", err)
+            return
+        fc = (resp or {}).get(entity, {}).get("forecast")
+        if fc:
+            self.forecast_raw = fc
+
+    # ---------------- schedule (read-only mirror of Smart Recovery) ----------------
+
+    def _schedule_key(self, z: dict[str, Any]) -> str:
+        return z.get(CONF_SCHEDULE_KEY) or z[CONF_NAME].lower()
+
+    def _bool(self, entity_id: str) -> bool:
+        st = self._state(entity_id)
+        return st is not None and st.state == "on"
+
+    def _read_schedule(self) -> dict[str, Any]:
+        """Current block, next block, its targets, and who is in charge. Empty if no schedule."""
+        now = dt_util.now()
+        block = None
+        end = None
+        for b in BLOCKS:
+            st = self._state(SCHED_BLOCK.format(block=b))
+            if st is not None and st.state == "on":
+                block = b
+                before = st.attributes.get("before")
+                try:
+                    end = dt_util.parse_datetime(str(before)) if before else None
+                except ValueError:
+                    end = None
+        if block is None or end is None:
+            return {}
+        nb = NEXT_BLOCK[block]
+        out: dict[str, Any] = {
+            "block": block,
+            "next_block": nb,
+            "block_end": end.isoformat(),
+            "minutes_left": max(0.0, (end - now).total_seconds() / 60.0),
+            "hold": self._bool(SCHED_HOLD),
+            "max_lead": self._value(SCHED_MAX_LEAD) or 120.0,
+            "zones": {},
+        }
+        for z in self.zones:
+            key = self._schedule_key(z)
+            ctl = self._state(z.get(CONF_CONTROL_CLIMATE))
+            mode = ctl.state if ctl is not None else None
+            band = None
+            if mode == "heat_cool":
+                try:
+                    raw = Template(SCHED_AUTO_BAND.format(key=key, block=nb), self.hass).async_render(
+                        parse_result=False)
+                    lo, hi = (float(v) for v in str(raw).split(","))
+                    band = (lo, hi)
+                except (TemplateError, ValueError, TypeError) as err:
+                    _LOGGER.debug("auto_band render failed for %s: %s", key, err)
+            out["zones"][z[CONF_NAME]] = {
+                "key": key,
+                "mode": mode,
+                "setpoint": self._value(SCHED_SETPOINT.format(key=key, block=nb)),
+                "band": band,
+                "manual": self._bool(SCHED_MANUAL.format(key=key)),
+                "away": self._bool(SCHED_AWAY.format(key=key)),
+                "old_lead": self._value(OLD_LEAD.format(key=key, block=nb)),
+                "old_recovering": self._bool(OLD_RECOVERING.format(key=key)),
+                "cur_temp": _num(ctl.attributes.get("temperature")) if ctl else None,
+                "cur_low": _num(ctl.attributes.get("target_temp_low")) if ctl else None,
+                "cur_high": _num(ctl.attributes.get("target_temp_high")) if ctl else None,
+            }
+        return out
+
+    # ---------------- scorecard ----------------
+
+    def _old_prediction(self, z: dict[str, Any], mode: str, needed: float) -> float | None:
+        key = self._schedule_key(z)
+        return old_linear_minutes(
+            needed,
+            self._value(OLD_OUTDOOR),
+            self._value(OLD_RATE.format(key=key, mode=mode, part="slope")),
+            self._value(OLD_RATE.format(key=key, mode=mode, part="intercept")),
+        )
+
+    def _observe_scorecard(self, samples: dict[str, Sample], prev: dict[str, Sample | None]) -> bool:
+        started = False
+        for z in self.zones:
+            name = z[CONF_NAME]
+            s = samples[name]
+            p = prev.get(name)
+            running = s.hp > 0.5 or s.aux > 0.5 or s.cool > 0.5
+            was_running = p is not None and (p.hp > 0.5 or p.aux > 0.5 or p.cool > 0.5)
+            mode, target = self._zone_target(z, s.tin) if s.tin is not None else (None, None)
+            old = None
+            if mode in ("heat", "cool") and target is not None and s.tin is not None:
+                need = (target - s.tin) if mode == "heat" else (s.tin - target)
+                old = self._old_prediction(z, mode, need)
+            before = name in self.scorecard.active
+            self.scorecard.observe(name, s.t, s.tin, running, s.aux > 0.5, mode, target,
+                                   was_running, old)
+            if not before and name in self.scorecard.active:
+                started = True
+        return started
 
     def _inputs_from_sample(self, s: Sample, **override: Any) -> Inputs:
         x = Inputs(
@@ -236,14 +391,107 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return "heat_cool", None
         return mode, None
 
-    def _compute_outputs(self, samples: dict[str, Sample]) -> dict[str, Any]:
+    # ---------------- forecast-driven inputs ----------------
+
+    def _forecast(self, samples: dict[str, Sample]) -> Forecast | None:
+        if not self.forecast_raw:
+            return None
+        any_s = next(iter(samples.values()))
+        return Forecast.from_ha(
+            self.forecast_raw, now=dt_util.utcnow(), station_temp=any_s.tout,
+            station_wind=any_s.wind, station_ghi=self._last_ghi,
+            lat=self.hass.config.latitude, lon=self.hass.config.longitude,
+        )
+
+    def _inputs_fn(
+        self, samples: dict[str, Sample], fc: Forecast | None,
+        stages: dict[str, dict[str, float]] | None = None,
+    ):
+        """minute → {zone: Inputs}, following the forecast when one is available."""
+        offset = (dt_util.now().utcoffset() or timedelta(0)).total_seconds() / 3600.0
+        stages = stages or {}
+
+        def fn(minute: int) -> dict[str, Inputs]:
+            w = fc.at(minute) if fc is not None else None
+            out = {}
+            for n, s in samples.items():
+                if w is not None and w["tout"] is not None:
+                    tout = w["tout"]
+                    wind = w["wind"] if w["wind"] is not None else s.wind
+                    solar = facade_irradiance(w["ghi"], w["azimuth"], w["elevation"])
+                    hour = hour_of(w["t"], offset)
+                else:
+                    tout = s.tout if s.tout is not None else 60.0
+                    wind = s.wind
+                    solar = dict(s.solar)
+                    hour = (s.hour + minute / 60.0) % 24
+                st = stages.get(n, {})
+                out[n] = Inputs(
+                    tout=tout, wind=wind, tother=s.tother, tbound=s.tbound, solar=solar,
+                    hp=st.get("hp", s.hp), aux=st.get("aux", s.aux), cool=st.get("cool", s.cool),
+                    rh=s.rh if s.rh is not None else 50.0, hour=hour,
+                )
+            return out
+
+        return fn
+
+    @staticmethod
+    def _stage(mode: str | None, aux: bool = False) -> dict[str, float]:
+        if mode == "heat":
+            return {"hp": 1.0, "aux": 1.0 if aux else 0.0, "cool": 0.0}
+        if mode == "cool":
+            return {"hp": 0.0, "aux": 0.0, "cool": 1.0}
+        return {"hp": 0.0, "aux": 0.0, "cool": 0.0}
+
+    def _next_block_target(self, zs: dict[str, Any], tin: float) -> tuple[str | None, float | None, float]:
+        """Direction, target and °F still needed for the next block, as Smart Recovery reasons."""
+        mode, c, band = zs.get("mode"), zs.get("setpoint"), zs.get("band")
+        if mode == "cool" and c is not None:
+            return ("cool", c, tin - c) if tin - c > 0.3 else ("cool", c, 0.0)
+        if mode == "heat" and c is not None:
+            return ("heat", c, c - tin) if c - tin > 0.3 else ("heat", c, 0.0)
+        if mode == "heat_cool" and band is not None:
+            lo, hi = band
+            if tin > hi + 0.3:
+                return "cool", hi, tin - hi
+            if tin < lo - 0.3:
+                return "heat", lo, lo - tin
+            return "heat_cool", None, 0.0
+        return None, None, 0.0
+
+    def _plan(self, z: dict[str, Any], sched: dict[str, Any], lead: float | None, would: bool) -> list[Setpoint]:
+        """Thermostat plan for the predicted path: now → next block (early if recovering)."""
+        name = z[CONF_NAME]
+        ctl = self._state(z.get(CONF_CONTROL_CLIMATE))
+        mode = ctl.state if ctl is not None else "off"
+        zs = (sched.get("zones") or {}).get(name, {})
+        cur = Setpoint(0, mode, low=zs.get("cur_temp") if mode == "heat" else zs.get("cur_low"),
+                       high=zs.get("cur_temp") if mode == "cool" else zs.get("cur_high"))
+        plans = [cur]
+        if not sched or sched.get("hold") or zs.get("manual") or zs.get("away") or mode == "off":
+            return plans
+        start = int(sched["minutes_left"])
+        if would and lead:
+            start = max(0, start - int(lead))
+        c, band = zs.get("setpoint"), zs.get("band")
+        if mode == "heat" and c is not None:
+            plans.append(Setpoint(start, "heat", low=c))
+        elif mode == "cool" and c is not None:
+            plans.append(Setpoint(start, "cool", high=c))
+        elif mode == "heat_cool" and band is not None:
+            plans.append(Setpoint(start, "heat_cool", low=band[0], high=band[1]))
+        return plans
+
+    def _compute_outputs(self, samples: dict[str, Sample], sched: dict[str, Any] | None = None) -> dict[str, Any]:
+        sched = sched or {}
         out: dict[str, Any] = {}
         tins = {n: s.tin for n, s in samples.items()}
         have_all = all(v is not None and samples[n].tout is not None for n, v in tins.items())
-        held = {n: self._inputs_from_sample(s) for n, s in samples.items()}
+        fc = self._forecast(samples)
+        held_fn = self._inputs_fn(samples, fc)
         temp_60: dict[str, float] = {}
         if have_all:
-            temp_60, _ = joint_simulate(self.models, tins, held, 60)
+            temp_60, _ = joint_simulate(self.models, tins, held_fn, 60)
 
         for z in self.zones:
             name = z[CONF_NAME]
@@ -253,6 +501,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "tin": s.tin,
                 "stage": stage_name(s.hp, s.aux, s.cool),
                 "aux_known": s.aux_known,
+                "excluded": s.excluded,
                 "updates": model.updates,
                 "rejected": model.rejected,
                 "rmse_1h": model.rmse_1h,
@@ -264,6 +513,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 },
                 "params": model.named_params(),
                 "param_std": [round(v, 4) for v in model.param_std()],
+                "forecast": fc is not None,
             }
             fit_ok = (model.updates >= READY_MIN_UPDATES
                       and model.rmse_1h is not None and model.rmse_1h <= READY_MAX_RMSE)
@@ -271,7 +521,6 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             zo["aux_ready"] = fit_ok and model.aux_samples >= READY_MIN_MODE_SAMPLES / 3
             zo["cool_ready"] = fit_ok and model.cool_samples >= READY_MIN_MODE_SAMPLES
             zo["drift_ready"] = fit_ok
-            # Ready = the mode the house is in right now has enough evidence.
             season_cool = s.tout is not None and s.tout >= 66
             zo["ready"] = zo["cool_ready"] if season_cool else zo["heat_ready"]
             if s.tin is None or s.tout is None:
@@ -285,6 +534,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             zo["cool_rate"] = model.rate(s.tin, self._inputs_from_sample(s, hp=0.0, aux=0.0, cool=1.0))
             zo["drift_rate"] = model.rate(s.tin, off)
 
+            # ---- time to the thermostat's current setpoint ----
             mode, target = self._zone_target(z, s.tin)
             zo["target_mode"], zo["target"] = mode, target
             if have_all and target is not None and mode in ("heat", "cool"):
@@ -292,32 +542,99 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if need <= 0.2:
                     zo["time_to_target"] = 0
                 else:
-                    sim_inputs = {}
+                    stages = {}
                     for oz in self.zones:
                         on = oz[CONF_NAME]
-                        o_mode, _ = self._zone_target(oz, tins[on])
-                        if on == name:
-                            o_mode = mode
-                        sim_inputs[on] = self._inputs_from_sample(
-                            samples[on],
-                            hp=1.0 if o_mode == "heat" else 0.0,
-                            aux=0.0,
-                            cool=1.0 if o_mode == "cool" else 0.0,
-                        )
-                    res = joint_time_to(self.models, tins, sim_inputs, name, target, 480, draws=20)
+                        o_mode = mode if on == name else self._zone_target(oz, tins[on])[0]
+                        stages[on] = self._stage(o_mode)
+                    fn = self._inputs_fn(samples, fc, stages)
+                    res = joint_time_to(self.models, tins, fn, name, target, 480, draws=20)
                     zo["time_to_target"] = res["minutes"]
                     zo["time_to_target_p10"] = res["p10"]
                     zo["time_to_target_p90"] = res["p90"]
                     if mode == "heat":
-                        aux_inputs = dict(sim_inputs)
-                        aux_inputs[name] = self._inputs_from_sample(samples[name], hp=1.0, aux=1.0, cool=0.0)
-                        _, hit = joint_simulate(self.models, tins, aux_inputs, 480, stop=(name, target))
+                        stages_aux = dict(stages)
+                        stages_aux[name] = self._stage("heat", aux=True)
+                        _, hit = joint_simulate(self.models, tins, self._inputs_fn(samples, fc, stages_aux),
+                                                480, stop=(name, target))
                         zo["time_to_target_with_aux"] = hit
             out[name] = zo
+
+        # ---- next schedule block: lead time and would-start (both floors recover together) ----
+        if sched and have_all:
+            stages: dict[str, dict[str, float]] = {}
+            targets: dict[str, tuple[str | None, float | None, float]] = {}
+            for z in self.zones:
+                name = z[CONF_NAME]
+                zs = sched["zones"].get(name, {})
+                targets[name] = self._next_block_target(zs, tins[name])
+                stages[name] = self._stage(targets[name][0] if targets[name][2] > 0 else None)
+            fn = self._inputs_fn(samples, fc, stages)
+            for z in self.zones:
+                name = z[CONF_NAME]
+                zs = sched["zones"].get(name, {})
+                d, tgt, need = targets[name]
+                zo = out[name]
+                blocked = ("hold" if sched["hold"] else "manual" if zs.get("manual")
+                           else "away" if zs.get("away")
+                           else "off" if zs.get("mode") not in ("heat", "cool", "heat_cool") else None)
+                nb = {
+                    "block": sched["block"], "next_block": sched["next_block"],
+                    "block_end": sched["block_end"], "minutes_left": round(sched["minutes_left"], 1),
+                    "direction": d if need > 0 else None, "target": tgt, "needed": round(need, 2),
+                    "blocked_by": blocked, "max_lead": sched["max_lead"],
+                    "old_lead": zs.get("old_lead"), "old_recovering": zs.get("old_recovering"),
+                }
+                if need <= 0 or tgt is None:
+                    nb.update(lead=0, lead_p10=0, lead_p90=0, would_start=False, start_by=None)
+                else:
+                    res = joint_time_to(self.models, tins, fn, name, tgt, 480, draws=20)
+                    lead_c, lead_90 = res["minutes"], res["p90"] or res["minutes"]
+                    nb.update(lead=lead_c, lead_p10=res["p10"], lead_p90=res["p90"])
+                    if d == "heat":
+                        st_aux = dict(stages)
+                        st_aux[name] = self._stage("heat", aux=True)
+                        _, hit = joint_simulate(self.models, tins, self._inputs_fn(samples, fc, st_aux),
+                                                480, stop=(name, tgt))
+                        nb["lead_with_aux"] = hit
+                    eff = min(lead_90, sched["max_lead"]) if lead_90 is not None else sched["max_lead"]
+                    start_by = (dt_util.parse_datetime(sched["block_end"]) - timedelta(minutes=eff))
+                    nb["start_by"] = start_by.isoformat()
+                    nb["would_start"] = blocked is None and 0 < sched["minutes_left"] <= eff
+                zo["next_block"] = nb
+
+        # ---- predicted path: thermostat plan simulated against the forecast ----
+        if have_all:
+            plans = {}
+            for z in self.zones:
+                nb = out[z[CONF_NAME]].get("next_block") or {}
+                plans[z[CONF_NAME]] = self._plan(z, sched, nb.get("lead_p90") or nb.get("lead"),
+                                                 bool(nb.get("would_start")) or bool(
+                                                     nb.get("lead") and nb.get("minutes_left") is not None
+                                                     and nb.get("lead_p90") is not None))
+            sim = thermostat_path(self.models, tins, self._inputs_fn(samples, fc, {}), plans,
+                                  PATH_MINUTES, every=PATH_EVERY)
+            t0 = dt_util.utcnow().timestamp()
+            outdoor = []
+            if fc is not None:
+                outdoor = [[int((t0 + m * 60) * 1000), round(fc.at(m)["tout"], 1)]
+                           for m in range(0, PATH_MINUTES + 1, 30) if fc.at(m)["tout"] is not None]
+            for z in self.zones:
+                name = z[CONF_NAME]
+                pth = sim["path"][name]
+                out[name]["path"] = [[int((t0 + m * 60) * 1000), t] for m, t, _ in pth]
+                out[name]["path_stage"] = [st for _, _, st in pth]
+                out[name]["path_runtime"] = sim["runtime"][name]
+                out[name]["path_end"] = pth[-1][1]
+                out[name]["path_3h"] = next((t for m, t, _ in pth if m >= 180), pth[-1][1])
+                out[name]["outdoor_path"] = outdoor
+
         out["_meta"] = {
             "backfilled_at": self.backfilled_at,
             "backfill_running": self.backfill_running,
             "backfill_summary": self.backfill_summary,
+            "forecast": fc is not None,
+            "schedule": {k: v for k, v in sched.items() if k != "zones"},
         }
         return out
 
@@ -339,11 +656,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "off": {"hp": 0.0, "aux": 0.0, "cool": 0.0},
             }.get(m or "", {})
 
-        inputs = {}
-        for n, s in latest.items():
-            override = stage(mode) if n == zone else stage(other_mode)
-            inputs[n] = self._inputs_from_sample(s, **override)
-        res = joint_time_to(self.models, tins, inputs, zone, target, max_minutes, draws=30)
+        stages = {n: (stage(mode) if n == zone else stage(other_mode)) for n in latest}
+        fn = self._inputs_fn(latest, self._forecast(latest), stages)
+        res = joint_time_to(self.models, tins, fn, zone, target, max_minutes, draws=30)
         return {
             "zone": zone,
             "mode": mode,
@@ -353,6 +668,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "p10": res["p10"],
             "p90": res["p90"],
             "model_ready": self.data.get(zone, {}).get("ready") if self.data else False,
+            "forecast": self.forecast_raw is not None,
         }
 
     # ---------------- backfill from recorder ----------------

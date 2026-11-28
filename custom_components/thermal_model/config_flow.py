@@ -14,15 +14,19 @@ from homeassistant.helpers import selector
 from .const import (
     BEACH_DEFAULTS, CONF_BOUNDARY, CONF_CONTROL_CLIMATE, CONF_EQUIPMENT_CLIMATE,
     CONF_HISTORY_TEMPERATURE, CONF_HUMIDITY, CONF_IRRADIANCE, CONF_NAME,
-    CONF_OUTDOOR_HUMIDITY, CONF_OUTDOOR_TEMP, CONF_TEMPERATURE, CONF_WIND, CONF_ZONES, DOMAIN,
+    CONF_FORECAST, CONF_OPENINGS, CONF_OUTDOOR_HUMIDITY, CONF_OUTDOOR_TEMP, CONF_TEMPERATURE,
+    CONF_WIND, CONF_ZONES, DOMAIN,
 )
 
-GLOBAL_KEYS = (CONF_OUTDOOR_TEMP, CONF_OUTDOOR_HUMIDITY, CONF_WIND, CONF_IRRADIANCE)
+GLOBAL_KEYS = (CONF_OUTDOOR_TEMP, CONF_OUTDOOR_HUMIDITY, CONF_WIND, CONF_IRRADIANCE,
+               CONF_FORECAST, CONF_OPENINGS)
 ZONE_KEYS = (CONF_CONTROL_CLIMATE, CONF_EQUIPMENT_CLIMATE, CONF_TEMPERATURE,
              CONF_HISTORY_TEMPERATURE, CONF_HUMIDITY, CONF_BOUNDARY)
 
 SENSOR = selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor"))
 CLIMATE = selector.EntitySelector(selector.EntitySelectorConfig(domain="climate"))
+WEATHER = selector.EntitySelector(selector.EntitySelectorConfig(domain="weather"))
+OPENINGS = selector.EntitySelector(selector.EntitySelectorConfig(domain="binary_sensor", multiple=True))
 
 
 def _opt(key: str, default: Any) -> vol.Optional:
@@ -35,6 +39,8 @@ def _global_schema(values: dict[str, Any]) -> vol.Schema:
         _opt(CONF_OUTDOOR_HUMIDITY, values.get(CONF_OUTDOOR_HUMIDITY)): SENSOR,
         _opt(CONF_WIND, values.get(CONF_WIND)): SENSOR,
         _opt(CONF_IRRADIANCE, values.get(CONF_IRRADIANCE)): SENSOR,
+        _opt(CONF_FORECAST, values.get(CONF_FORECAST, "weather.forecast_beach")): WEATHER,
+        _opt(CONF_OPENINGS, values.get(CONF_OPENINGS)): OPENINGS,
     })
 
 

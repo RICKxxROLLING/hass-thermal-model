@@ -26,7 +26,16 @@ On first setup it replays the recorder's history (default 10 days) to bootstrap.
 | `sensor.thermal_model_<zone>_cooling_rate` | °F/h right now |
 | `sensor.thermal_model_<zone>_hvac_stage` | idle / heat_pump / heat_pump_aux / aux_only / cooling |
 | `sensor.thermal_model_<zone>_model_1_hour_error` | Rolling RMSE of 1-hour replays (diagnostic; learned params in attributes) |
+| `sensor.thermal_model_<zone>_lead_for_next_block` | Minutes of runtime needed to reach the **next schedule block's** target, forecast-driven, both zones simulated together. Attributes: `next_block`, `target`, `direction`, `minutes_left`, `lead_p10`/`lead_p90`, `lead_with_aux`, `start_by`, `would_start`, `blocked_by`, and the old system's `old_lead` / `old_recovering` |
+| `sensor.thermal_model_<zone>_predicted_temperature_in_3_hours` | The thermostat plan (current setpoint, then the next block's, started early when a recovery is due) simulated 8 h ahead against the forecast. Attributes: `path` / `outdoor_path` as `[epoch_ms, °F]` pairs, `path_stage`, `runtime_minutes` |
+| `sensor.thermal_model_<zone>_recovery_prediction_error` | Head-to-head scorecard: median absolute error (minutes) of the new model's recovery-time predictions, against the old linear model on the same recoveries. Attributes: both models' median/p90 error, `new_wins`, the running recovery and the last 8 |
+| `binary_sensor.thermal_model_<zone>_would_pre_condition_now` | Shadow signal: on when the new model would be pre-conditioning for the next block (p90 lead, capped at the max lead time; stands down for hold, manual, away or off) |
 | `binary_sensor.thermal_model_<zone>_model_ready` | Fit is good (≥ 300 updates, 1-hour RMSE ≤ 1 °F) **and** the current season's mode has ≥ 36 windows (~12 h) of runtime. Attributes break out heat / aux / cool / drift readiness |
+
+## Forecast and schedule (v0.2)
+- Hourly forecasts come from a weather entity (`weather.forecast_beach`), refreshed every 30 min. They're bias-corrected toward the on-site station: the temperature offset decays over ~3 h, and wind is scaled to the station's sheltered reading. Irradiance comes from a clear-sky model × cloud cover, blended from the measured value over the first hour.
+- Next-block targets mirror Smart Recovery exactly. In heat or cool mode the target is the block's comfort setpoint. In auto mode the band comes from your `auto_band` macro in `custom_templates/hvac.jinja`, rendered live, so the rule lives in one place.
+- Optional door/window sensors pause learning while any is open.
 
 ## Services
 - `thermal_model.predict`: `zone`, `target`, `mode` (heat / heat_aux / cool / off), optional `other_zones_mode` and `max_minutes`. Returns minutes with p10/p90.

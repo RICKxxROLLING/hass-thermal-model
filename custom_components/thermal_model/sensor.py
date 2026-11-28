@@ -81,6 +81,34 @@ SENSORS: tuple[ThermalSensorDescription, ...] = (
         attrs=lambda z: {"aux_known": z.get("aux_known")},
     ),
     ThermalSensorDescription(
+        key="next_block_lead", translation_key="next_block_lead",
+        device_class=SensorDeviceClass.DURATION, native_unit_of_measurement=UnitOfTime.MINUTES,
+        state_class=SensorStateClass.MEASUREMENT,
+        value=lambda z: (z.get("next_block") or {}).get("lead"),
+        attrs=lambda z: {k: v for k, v in (z.get("next_block") or {}).items() if k != "lead"},
+    ),
+    ThermalSensorDescription(
+        key="predicted_path", translation_key="predicted_path",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
+        suggested_display_precision=1,
+        value=lambda z: z.get("path_3h"),
+        attrs=lambda z: {
+            "path": z.get("path"),
+            "path_stage": z.get("path_stage"),
+            "outdoor_path": z.get("outdoor_path"),
+            "runtime_minutes": z.get("path_runtime"),
+            "in_8_hours": z.get("path_end"),
+            "forecast": z.get("forecast"),
+        },
+    ),
+    ThermalSensorDescription(
+        key="scorecard", translation_key="scorecard",
+        native_unit_of_measurement=UnitOfTime.MINUTES, state_class=SensorStateClass.MEASUREMENT,
+        value=lambda z: (z.get("scorecard") or {}).get("new_median_error"),
+        attrs=lambda z: z.get("scorecard") or {},
+    ),
+    ThermalSensorDescription(
         key="model_rmse", translation_key="model_rmse",
         native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
         state_class=SensorStateClass.MEASUREMENT, suggested_display_precision=2,
@@ -117,7 +145,9 @@ def zone_device(coord: ThermalCoordinator, zone: str) -> DeviceInfo:
 class ThermalSensor(CoordinatorEntity[ThermalCoordinator], SensorEntity):
     _attr_has_entity_name = True
     # Learned parameters change every 5 minutes; keep them out of the recorder.
-    _unrecorded_attributes = frozenset({"params", "samples"})
+    _unrecorded_attributes = frozenset({
+        "params", "samples", "path", "path_stage", "outdoor_path", "last", "running",
+    })
     entity_description: ThermalSensorDescription
 
     def __init__(self, coord: ThermalCoordinator, zone: str, desc: ThermalSensorDescription) -> None:

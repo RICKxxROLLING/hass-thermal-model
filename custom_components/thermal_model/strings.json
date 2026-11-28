@@ -8,7 +8,9 @@
           "outdoor_temperature": "Outdoor temperature",
           "outdoor_humidity": "Outdoor humidity",
           "wind_speed": "Wind speed",
-          "irradiance": "Solar irradiance (W/m²)"
+          "irradiance": "Solar irradiance (W/m²)",
+          "forecast": "Hourly forecast (weather entity)",
+          "openings": "Doors and windows (learning pauses while any is open)"
         }
       },
       "zone": {
@@ -36,7 +38,9 @@
           "outdoor_temperature": "Outdoor temperature",
           "outdoor_humidity": "Outdoor humidity",
           "wind_speed": "Wind speed",
-          "irradiance": "Solar irradiance (W/m²)"
+          "irradiance": "Solar irradiance (W/m²)",
+          "forecast": "Hourly forecast (weather entity)",
+          "openings": "Doors and windows (learning pauses while any is open)"
         }
       },
       "zone": {
@@ -81,11 +85,23 @@
       },
       "model_rmse": {
         "name": "Model 1-hour error"
+      },
+      "next_block_lead": {
+        "name": "Lead for next block"
+      },
+      "predicted_path": {
+        "name": "Predicted temperature in 3 hours"
+      },
+      "scorecard": {
+        "name": "Recovery prediction error"
       }
     },
     "binary_sensor": {
       "model_ready": {
         "name": "Model ready"
+      },
+      "would_start_recovery": {
+        "name": "Would pre-condition now"
       }
     }
   },

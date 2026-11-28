@@ -25,6 +25,8 @@ CONF_OUTDOOR_HUMIDITY = "outdoor_humidity"
 CONF_WIND = "wind_speed"
 CONF_IRRADIANCE = "irradiance"
 CONF_ZONES = "zones"
+CONF_FORECAST = "forecast"                    # weather entity with hourly forecasts
+CONF_OPENINGS = "openings"                    # door/window binary_sensors; learning pauses while open
 
 # Per-zone keys
 CONF_NAME = "name"
@@ -35,15 +37,19 @@ CONF_HISTORY_TEMPERATURE = "history_temperature"  # fine-grained temp for backfi
 CONF_HUMIDITY = "humidity"
 CONF_BOUNDARY = "boundary_temperature"        # e.g. garage/basement next to the zone
 CONF_SOLAR_PRIOR = "solar_prior"              # e/s/w/n relative window weights
+CONF_SCHEDULE_KEY = "schedule_key"            # floor key in the hvac_* schedule helpers
 
 BEACH_DEFAULTS = {
     CONF_OUTDOOR_TEMP: "sensor.weather_station_temperature",
     CONF_OUTDOOR_HUMIDITY: "sensor.weather_station_humidity",
     CONF_WIND: "sensor.weather_station_wind_speed_average",
     CONF_IRRADIANCE: "sensor.weather_station_irradiance",
+    CONF_FORECAST: "weather.forecast_beach",
+    CONF_OPENINGS: [],
     CONF_ZONES: [
         {
             CONF_NAME: "Upstairs",
+            CONF_SCHEDULE_KEY: "upstairs",
             CONF_CONTROL_CLIMATE: "climate.upstairs",
             CONF_EQUIPMENT_CLIMATE: "climate.upstairs_2",
             CONF_HISTORY_TEMPERATURE: "sensor.hvac_upstairs_indoor_temp",
@@ -54,6 +60,7 @@ BEACH_DEFAULTS = {
         },
         {
             CONF_NAME: "Downstairs",
+            CONF_SCHEDULE_KEY: "downstairs",
             CONF_CONTROL_CLIMATE: "climate.downstairs",
             CONF_EQUIPMENT_CLIMATE: "climate.downstairs_2",
             CONF_HISTORY_TEMPERATURE: "sensor.hvac_downstairs_indoor_temp",
@@ -73,3 +80,26 @@ ZONE_PRIORS = {
 }
 
 MODES = ("heat", "heat_aux", "cool", "off")
+
+FORECAST_REFRESH_MINUTES = 30
+PATH_MINUTES = 480
+PATH_EVERY = 10
+
+# ---- Beach schedule helpers (read-only; Phase 2 mirrors Smart Recovery) ----
+BLOCKS = ("wake", "day", "evening", "sleep")
+NEXT_BLOCK = {"wake": "day", "day": "evening", "evening": "sleep", "sleep": "wake"}
+SCHED_BLOCK = "binary_sensor.hvac_block_{block}"
+SCHED_SETPOINT = "input_number.hvac_{key}_cool_{block}"   # one comfort setpoint per block
+SCHED_AUTO_BAND = "{{% from 'hvac.jinja' import auto_band %}}{{{{ auto_band('{key}', '{block}') }}}}"
+SCHED_MANUAL = "input_boolean.hvac_{key}_manual_active"
+SCHED_AWAY = "input_boolean.hvac_{key}_away"
+SCHED_HOLD = "input_boolean.hvac_hold"
+SCHED_MAX_LEAD = "input_number.hvac_max_recovery_minutes"
+OLD_LEAD = "sensor.hvac_{key}_time_to_{block}"
+OLD_RECOVERING = "input_boolean.hvac_{key}_recovering"
+OLD_RATE = "input_number.hvac_{key}_rate_{mode}_{part}"   # mode heat/cool, part slope/intercept
+OLD_OUTDOOR = "sensor.hvac_outdoor_reference"
+
+SCORECARD_KEEP = 60
+SCORECARD_MIN_GAP = 1.0        # °F between indoor and target for a run to count as a recovery
+SCORECARD_MAX_MINUTES = 600

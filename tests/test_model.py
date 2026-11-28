@@ -172,3 +172,91 @@ def test_out_of_season_knot_keeps_value():
     # Then a long warm spell where the 25 °F knot never runs
     train(model, simulate_house(days=10, seed=3, tout_mean=62))
     assert abs(model.theta[IDX["hp_25"]] - cold_knot) < 0.25
+
+
+# ---------------- Phase 2: forecast + thermostat path ----------------
+
+from thermal_model.forecast import Forecast, clear_sky_ghi, cloud_factor  # noqa: E402
+from thermal_model.model import Setpoint, thermostat_path  # noqa: E402
+
+
+def _ha_forecast(start: datetime, temps: list[float], wind=15.0, cloud=0.0) -> list[dict]:
+    return [
+        {"datetime": (start + timedelta(hours=i)).isoformat(), "temperature": t,
+         "wind_speed": wind, "cloud_coverage": cloud}
+        for i, t in enumerate(temps)
+    ]
+
+
+def test_forecast_bias_and_scaling():
+    now = datetime(2026, 11, 28, 17, 0, tzinfo=timezone.utc)
+    fc = Forecast.from_ha(
+        _ha_forecast(now, [56, 57, 58, 58, 56, 54, 52, 50]),
+        now=now, station_temp=54.0, station_wind=6.0, station_ghi=500.0, lat=LAT, lon=LON,
+    )
+    a0 = fc.at(0)
+    assert abs(a0["tout"] - 54.0) < 0.01          # anchored to the station now
+    assert abs(a0["wind"] - 6.0) < 0.01           # forecast wind scaled to station
+    a6 = fc.at(360)
+    assert abs(a6["tout"] - (52 - 2 * math.exp(-2))) < 0.05   # bias decays
+    assert abs(a0["ghi"] - 500.0) < 1e-6
+    assert fc.at(600)["ghi"] == 0.0               # after sunset
+    assert clear_sky_ghi(45) > clear_sky_ghi(15) > 0
+    assert cloud_factor(100) < cloud_factor(50) < cloud_factor(0) == 1.0
+
+
+def test_forecast_drives_simulation():
+    model = ZoneModel()
+    train(model, simulate_house(days=10))
+    models = {"up": model, "down": model}
+    tins = {"up": 63.0, "down": 63.0}
+    warm = {z: Inputs(tout=60.0, wind=5, hp=1.0, hour=8) for z in models}
+    cold = {z: Inputs(tout=42.0, wind=5, hp=1.0, hour=8) for z in models}
+    fast = joint_time_to(models, tins, warm, "up", 68.0, draws=0)["minutes"]
+    slow = joint_time_to(models, tins, cold, "up", 68.0, draws=0)["minutes"]
+    falling = joint_time_to(models, tins, lambda m: warm if m < 30 else cold, "up", 68.0, draws=0)["minutes"]
+    print("fast", fast, "falling", falling, "slow", slow)
+    assert fast is not None and slow is not None and falling is not None
+    assert fast < falling <= slow
+
+
+def test_thermostat_path_holds_setpoint():
+    model = ZoneModel()
+    train(model, simulate_house(days=10))
+    models = {"up": model, "down": model}
+    x = {z: Inputs(tout=45.0, wind=8, hour=12) for z in models}
+    plans = {z: [Setpoint(0, "heat", low=66.0), Setpoint(120, "heat", low=69.0)] for z in models}
+    out = thermostat_path(models, {"up": 62.0, "down": 62.0}, x, plans, 360)
+    up = out["path"]["up"]
+    temps_mid = [t for m, t, _ in up if 90 <= m <= 120]
+    temps_end = [t for m, t, _ in up if m >= 300]
+    assert all(64.5 < t < 67.5 for t in temps_mid), temps_mid
+    assert all(67.5 < t < 70.5 for t in temps_end), temps_end
+    assert out["runtime"]["up"]["heat"] > 0
+
+
+def test_scorecard_head_to_head():
+    from thermal_model.scorecard import Scorecard, old_linear_minutes
+    sc = Scorecard(min_gap=1.0)
+    t = 0.0
+    # idle, then the heat pump starts 3 °F below target
+    sc.observe("up", t, 66.0, False, False, "heat", 69.0, False, None)
+    t += 60
+    sc.observe("up", t, 66.0, True, False, "heat", 69.0, False, old_linear_minutes(3.0, 50, 0.1, -2.0))
+    assert "up" in sc.active and sc.active["up"].pred_old == 3.0 / 3.0 * 60
+    sc.fill_new_prediction("up", 95.0, 110.0)
+    tin = 66.0
+    for _ in range(100):
+        t += 60
+        tin += 0.03
+        sc.observe("up", t, tin, True, False, "heat", 69.0, True, None)
+        if "up" not in sc.active:
+            break
+    st = sc.stats("up")
+    assert st["recoveries"] == 1 and st["head_to_head"] == 1
+    assert st["new_wins"] == 1                      # 95 predicted vs ~94 actual beats 60
+    assert st["new_median_error"] < st["old_median_error"]
+    # A setpoint change mid-run aborts without scoring
+    sc.observe("up", t + 60, 60.0, True, False, "heat", 66.0, False, 30.0)
+    sc.observe("up", t + 120, 60.5, True, False, "heat", 68.0, True, None)
+    assert "up" not in sc.active and sc.stats("up")["recoveries"] == 1

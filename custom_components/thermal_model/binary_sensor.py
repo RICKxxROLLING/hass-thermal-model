@@ -19,7 +19,10 @@ async def async_setup_entry(
     hass: HomeAssistant, entry, async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     coord: ThermalCoordinator = entry.runtime_data
-    async_add_entities(ModelReady(coord, z[CONF_NAME]) for z in coord.zones)
+    async_add_entities(
+        [ModelReady(coord, z[CONF_NAME]) for z in coord.zones]
+        + [WouldStart(coord, z[CONF_NAME]) for z in coord.zones]
+    )
 
 
 class ModelReady(CoordinatorEntity[ThermalCoordinator], BinarySensorEntity):
@@ -55,4 +58,37 @@ class ModelReady(CoordinatorEntity[ThermalCoordinator], BinarySensorEntity):
             "backfilled_at": meta.get("backfilled_at"),
             "backfill_running": meta.get("backfill_running"),
             "backfill_summary": meta.get("backfill_summary", {}).get(self.zone),
+        }
+
+
+class WouldStart(CoordinatorEntity[ThermalCoordinator], BinarySensorEntity):
+    """On when the new model would be pre-conditioning this zone now (shadow only)."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "would_start_recovery"
+
+    def __init__(self, coord: ThermalCoordinator, zone: str) -> None:
+        super().__init__(coord)
+        self.zone = zone
+        self._attr_unique_id = f"{coord.config_entry.entry_id}_{zone}_would_start".lower()
+        self._attr_device_info = zone_device(coord, zone)
+
+    @property
+    def _nb(self) -> dict[str, Any]:
+        return (self.coordinator.data or {}).get(self.zone, {}).get("next_block") or {}
+
+    @property
+    def is_on(self) -> bool:
+        return bool(self._nb.get("would_start"))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        nb = self._nb
+        return {
+            "next_block": nb.get("next_block"),
+            "start_by": nb.get("start_by"),
+            "lead": nb.get("lead"),
+            "lead_p90": nb.get("lead_p90"),
+            "old_recovering": nb.get("old_recovering"),
+            "blocked_by": nb.get("blocked_by"),
         }
