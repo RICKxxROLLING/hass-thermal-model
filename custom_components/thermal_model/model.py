@@ -189,6 +189,7 @@ class ZoneModel:
         self.idle_samples = 0.0
         self.rmse_1h: float | None = None
         self.rmse_count = 0
+        self.last_t = 0.0   # epoch seconds of the newest window learned
 
     # ---------------- learning ----------------
 
@@ -335,6 +336,7 @@ class ZoneModel:
             "idle_samples": self.idle_samples,
             "rmse_1h": self.rmse_1h,
             "rmse_count": self.rmse_count,
+            "last_t": self.last_t,
             "features": list(FEATURES),
         }
 
@@ -344,7 +346,7 @@ class ZoneModel:
         self.theta = data["theta"]
         self.P = data["P"]
         for key in ("noise_var", "updates", "rejected", "weight_sum", "hp_samples",
-                    "aux_samples", "cool_samples", "idle_samples", "rmse_1h", "rmse_count"):
+                    "aux_samples", "cool_samples", "idle_samples", "rmse_1h", "rmse_count", "last_t"):
             if key in data:
                 setattr(self, key, data[key])
 

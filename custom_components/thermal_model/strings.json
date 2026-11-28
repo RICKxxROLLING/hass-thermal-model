@@ -54,11 +54,21 @@
   },
   "entity": {
     "sensor": {
-      "time_to_target": {"name": "Time to setpoint"},
-      "free_float": {"name": "Free-float temperature"},
-      "temp_in_60": {"name": "Temperature in 1 hour"},
-      "heat_rate": {"name": "Heat pump heating rate"},
-      "cool_rate": {"name": "Cooling rate"},
+      "time_to_target": {
+        "name": "Time to setpoint"
+      },
+      "free_float": {
+        "name": "Free-float temperature"
+      },
+      "temp_in_60": {
+        "name": "Temperature in 1 hour"
+      },
+      "heat_rate": {
+        "name": "Heat pump heating rate"
+      },
+      "cool_rate": {
+        "name": "Cooling rate"
+      },
       "hvac_stage": {
         "name": "HVAC stage",
         "state": {
@@ -69,10 +79,14 @@
           "cooling": "Cooling"
         }
       },
-      "model_rmse": {"name": "Model 1-hour error"}
+      "model_rmse": {
+        "name": "Model 1-hour error"
+      }
     },
     "binary_sensor": {
-      "model_ready": {"name": "Model ready"}
+      "model_ready": {
+        "name": "Model ready"
+      }
     }
   },
   "services": {
@@ -80,22 +94,47 @@
       "name": "Predict time to temperature",
       "description": "Simulate how long a zone takes to reach a temperature from now, with the other zones in a given mode. Returns minutes with p10/p90.",
       "fields": {
-        "zone": {"name": "Zone", "description": "Zone name, e.g. Upstairs."},
-        "target": {"name": "Target", "description": "Target temperature."},
-        "mode": {"name": "Mode", "description": "heat (heat pump only), heat_aux, cool or off."},
-        "other_zones_mode": {"name": "Other zones mode", "description": "What the other zones do meanwhile. Default: their current stage."},
-        "max_minutes": {"name": "Max minutes", "description": "Give up after this long."}
+        "zone": {
+          "name": "Zone",
+          "description": "Zone name, e.g. Upstairs."
+        },
+        "target": {
+          "name": "Target",
+          "description": "Target temperature."
+        },
+        "mode": {
+          "name": "Mode",
+          "description": "heat (heat pump only), heat_aux, cool or off."
+        },
+        "other_zones_mode": {
+          "name": "Other zones mode",
+          "description": "What the other zones do meanwhile. Default: their current stage."
+        },
+        "max_minutes": {
+          "name": "Max minutes",
+          "description": "Give up after this long."
+        }
       }
     },
     "backfill": {
       "name": "Backfill from history",
-      "description": "Replay recorder history through the learner.",
-      "fields": {"days": {"name": "Days", "description": "How many days of history to replay."}}
+      "description": "Replay recorder history through the learner. Stretches a zone has already learned are skipped; use Reset zone first to relearn from scratch.",
+      "fields": {
+        "days": {
+          "name": "Days",
+          "description": "How many days of history to replay."
+        }
+      }
     },
     "reset_zone": {
       "name": "Reset zone",
       "description": "Forget everything learned for a zone and start again from the floor-plan priors.",
-      "fields": {"zone": {"name": "Zone", "description": "Zone name."}}
+      "fields": {
+        "zone": {
+          "name": "Zone",
+          "description": "Zone name."
+        }
+      }
     }
   }
 }

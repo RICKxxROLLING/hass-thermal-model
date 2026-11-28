@@ -106,6 +106,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.backfill_summary: dict[str, Any] = {}
         self._tick = 0
         self._last_save = time.monotonic()
+        self._outputs_dirty = True
 
     # ---------------- persistence ----------------
 
@@ -131,6 +132,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def reset_zone(self, name: str) -> None:
         old = self.models[name]
         self.models[name] = ZoneModel(prior=old.prior, forgetting=old.lam)
+        self._outputs_dirty = True
 
     # ---------------- sampling ----------------
 
@@ -189,12 +191,14 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             for name, buf in self.buffers.items():
                 model = self.models[name]
                 w = build_window(list(buf), WINDOW_MINUTES)
-                if w is not None:
+                if w is not None and w.t_end > model.last_t:
                     model.update(w.tin, w.inputs, w.rate, w.weight)
+                    model.last_t = w.t_end
                 err = replay_error(model, list(buf), 60)
                 if err is not None:
                     model.record_rmse(err)
-        if self.data is None or self._tick % LEARN_EVERY_MINUTES == 0:
+        if self.data is None or self._outputs_dirty or self._tick % LEARN_EVERY_MINUTES == 0:
+            self._outputs_dirty = False
             outputs = await self.hass.async_add_executor_job(self._compute_outputs, samples)
         else:
             outputs = self.data
@@ -353,6 +357,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.backfill_running:
             return {"status": "already_running"}
         self.backfill_running = True
+        self._outputs_dirty = True
         try:
             end = dt_util.utcnow()
             start = end - timedelta(days=days)
@@ -380,6 +385,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return summary
         finally:
             self.backfill_running = False
+            self._outputs_dirty = True
             await self.async_request_refresh()
 
     def _replay(self, states: dict[str, list[State]], start: datetime, end: datetime) -> dict[str, Any]:
@@ -446,8 +452,11 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 for name, buf in bufs.items():
                     model = self.models[name]
                     w = build_window(list(buf), WINDOW_MINUTES)
-                    if w is not None and model.update(w.tin, w.inputs, w.rate, w.weight):
+                    if w is None or w.t_end <= model.last_t:
+                        continue  # already learned this stretch
+                    if model.update(w.tin, w.inputs, w.rate, w.weight):
                         counts[name]["windows"] += 1
+                    model.last_t = w.t_end
                     if minute % 30 == 0:
                         err = replay_error(model, list(buf), 60)
                         if err is not None:
