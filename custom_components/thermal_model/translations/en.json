@@ -129,6 +129,15 @@
       },
       "would_start_cost_aware": {
         "name": "Would start solar-aware recovery now"
+      },
+      "model_in_control": {
+        "name": "Model in control"
+      },
+      "heating_ready": {
+        "name": "Ready to take over heating"
+      },
+      "cooling_ready": {
+        "name": "Ready to take over cooling"
       }
     },
     "text": {
@@ -139,6 +148,14 @@
     "datetime": {
       "flight_lands": {
         "name": "Flight lands (scheduled)"
+      }
+    },
+    "switch": {
+      "heating_control": {
+        "name": "Model controls heating"
+      },
+      "cooling_control": {
+        "name": "Model controls cooling"
       }
     },
     "button": {

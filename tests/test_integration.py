@@ -175,6 +175,24 @@ async def test_flight_return_plan(hass: HomeAssistant) -> None:
     assert rh.state == "unknown"                         # deep away, no flight
     sb = hass.states.get("sensor.thermal_model_upstairs_recommended_setback")
     print("setback with nobody due", sb.state, dict(sb.attributes))
+    # Phase 5: shadow by default — nothing in control, nothing written
+    assert hass.states.get("switch.thermal_model_house_model_controls_heating").state == "off"
+    ic = hass.states.get("binary_sensor.thermal_model_upstairs_model_in_control")
+    assert ic.state == "off" and ic.attributes["reason"] == "shadow"
+    assert hass.states.get("binary_sensor.thermal_model_house_ready_to_take_over_heating").state == "off"
+    assert hass.states.get("input_boolean.hvac_upstairs_recovering") is None
+    # Flip heating live: an unfitted model must fall back, still writing nothing
+    await hass.services.async_call("switch", "turn_on",
+                                   {"entity_id": "switch.thermal_model_house_model_controls_heating"}, blocking=True)
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=70))
+    await hass.async_block_till_done()
+    ic = hass.states.get("binary_sensor.thermal_model_upstairs_model_in_control")
+    print("live heating, unfitted", ic.state, dict(ic.attributes))
+    assert ic.state == "off" and "fallback" in ic.attributes["reason"]
+    assert hass.states.get("input_boolean.hvac_upstairs_recovering") is None
+    assert hass.states.get("input_boolean.hvac_upstairs_away").state == "off"
+    await hass.services.async_call("switch", "turn_off",
+                                   {"entity_id": "switch.thermal_model_house_model_controls_heating"}, blocking=True)
     cs = hass.states.get("sensor.thermal_model_upstairs_solar_aware_recovery_start")
     assert cs is not None, sorted(e for e in hass.states.async_entity_ids() if "cost" in e)
     cands = cs.attributes.get("candidates") or []

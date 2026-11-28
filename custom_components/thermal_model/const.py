@@ -4,7 +4,7 @@ from __future__ import annotations
 
 DOMAIN = "thermal_model"
 STORAGE_VERSION = 1
-PLATFORMS = ["sensor", "binary_sensor", "text", "datetime", "button"]
+PLATFORMS = ["sensor", "binary_sensor", "text", "datetime", "button", "switch"]
 
 SAMPLE_SECONDS = 60
 LEARN_EVERY_MINUTES = 5

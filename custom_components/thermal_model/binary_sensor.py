@@ -12,7 +12,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import CONF_NAME, READY_MAX_RMSE, READY_MIN_MODE_SAMPLES, READY_MIN_UPDATES
 from .coordinator import ThermalCoordinator
-from .sensor import zone_device
+from .sensor import house_device, zone_device
 
 
 async def async_setup_entry(
@@ -24,6 +24,8 @@ async def async_setup_entry(
         + [WouldStart(coord, z[CONF_NAME]) for z in coord.zones]
         + [WouldStartReturn(coord, z[CONF_NAME]) for z in coord.zones]
         + [WouldStartCostAware(coord, z[CONF_NAME]) for z in coord.zones]
+        + [InControl(coord, z[CONF_NAME]) for z in coord.zones]
+        + [ModeReady(coord, "heat"), ModeReady(coord, "cool")]
     )
 
 
@@ -146,3 +148,58 @@ class WouldStartCostAware(CoordinatorEntity[ThermalCoordinator], BinarySensorEnt
     def extra_state_attributes(self) -> dict[str, Any]:
         p = self._plan
         return {k: p.get(k) for k in ("start_at", "status", "blocked_by", "needs_aux", "aux_minutes_saved", "grid_kwh_saved")}
+
+
+class InControl(CoordinatorEntity[ThermalCoordinator], BinarySensorEntity):
+    """On while the model, not Smart Recovery, decides this floor's recoveries.
+
+    Smart Recovery's start branch checks this is not 'on'; if the integration is
+    down the entity is unavailable and Smart Recovery carries on as before.
+    """
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "model_in_control"
+
+    def __init__(self, coord: ThermalCoordinator, zone: str) -> None:
+        super().__init__(coord)
+        self.zone = zone
+        self._attr_unique_id = f"{coord.config_entry.entry_id}_{zone}_in_control".lower()
+        self._attr_device_info = zone_device(coord, zone)
+
+    @property
+    def _c(self) -> dict[str, Any]:
+        return (self.coordinator.data or {}).get(self.zone, {}).get("control") or {}
+
+    @property
+    def is_on(self) -> bool:
+        return bool(self._c.get("in_control"))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return dict(self._c)
+
+
+class ModeReady(CoordinatorEntity[ThermalCoordinator], BinarySensorEntity):
+    """On once the model has earned control of heating (or cooling)."""
+
+    _attr_has_entity_name = True
+
+    def __init__(self, coord: ThermalCoordinator, mode: str) -> None:
+        super().__init__(coord)
+        self.mode = mode
+        self._attr_translation_key = f"{mode}ing_ready"
+        self._attr_unique_id = f"{coord.config_entry.entry_id}_{mode}_ready"
+        self._attr_device_info = house_device(coord)
+
+    @property
+    def _r(self) -> dict[str, Any]:
+        return ((self.coordinator.data or {}).get("_control") or {}).get(self.mode) or {}
+
+    @property
+    def is_on(self) -> bool:
+        return bool(self._r.get("ready"))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {**self._r, "live": ((self.coordinator.data or {}).get("_control") or {}).get("live", {}).get(self.mode),
+                "log": ((self.coordinator.data or {}).get("_control") or {}).get("log")}

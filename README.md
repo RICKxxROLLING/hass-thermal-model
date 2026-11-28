@@ -88,6 +88,26 @@ every candidate with kWh, solar kWh, grid kWh, aux minutes, $ and whether it's o
 `sensor.thermal_model_<zone>_grid_energy_saved_by_recovery_timing` (vs starting at the
 latest on-time moment), `binary_sensor.thermal_model_<zone>_would_start_solar_aware_recovery_now`.
 
+## Live control (v0.5.0)
+
+Everything above runs in shadow until you flip **Model controls heating** or
+**Model controls cooling** (`switch.thermal_model_house_model_controls_*`). The model
+never calls a climate service. Live, it takes over two existing decisions through the
+schedule helpers:
+
+- **Schedule recovery:** turns on `input_boolean.hvac_<floor>_recovering` when the
+  solar-aware planner (or the p90 lead) says start; Apply Schedule writes the setpoints.
+  Smart Recovery's start branch stands down while `binary_sensor.thermal_model_<zone>_model_in_control` is on.
+- **Return home:** turns a floor's away flag off ahead of the earliest ETA, and back on if
+  nobody is home 90 min after it.
+
+A floor drops back to Smart Recovery automatically when the model's 1-hour error goes above
+1.5 °F, its indoor temperature is missing, the model isn't fitted, or the integration is down.
+
+`binary_sensor.thermal_model_house_ready_to_take_over_{heating,cooling}` turn on after 15
+scored recoveries in that mode with median error ≤15 min, p90 ≤30 min and 1-hour RMSE ≤1 °F.
+Aux is not a gate.
+
 ## Services
 - `thermal_model.predict`: `zone`, `target`, `mode` (heat / heat_aux / cool / off), optional `other_zones_mode` and `max_minutes`. Returns minutes with p10/p90.
 - `thermal_model.backfill`: replays N days of recorder history.

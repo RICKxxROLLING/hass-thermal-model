@@ -1,7 +1,10 @@
 """Sampling, learning and prediction loop for the Thermal Model integration.
 
-Shadow mode only: this coordinator reads states and publishes predictions. It
-never calls a climate service.
+Never calls a climate service. In shadow mode (the default) it only reads
+states and publishes predictions. When Riley switches heating or cooling to
+live, it takes over two existing decisions through the schedule's own helpers:
+turning on `input_boolean.hvac_<floor>_recovering` and lifting/re-arming
+`input_boolean.hvac_<floor>_away` for a return (see control.py).
 """
 
 from __future__ import annotations
@@ -44,6 +47,10 @@ from .const import (
     COST_EXTRA_LOOKBACK, COST_STEP_MINUTES, COST_TAIL_MINUTES, DEFAULT_IMPORT_RATE,
 )
 from .cost import BaseLoad, PowerModel, Tariff, choose_start, price_plan, pv_kw_at
+from .control import (
+    ZoneControlInput, in_control, mode_readiness, should_rearm_away, should_release_away,
+    should_start_recovery,
+)
 from .eta import Eta, Flight, Person, apply_tracking, flights_from_events, haversine_km, house_eta, normalise_flight
 from .forecast import Forecast, hour_of
 from .model import Inputs, Setpoint, ZoneModel, joint_simulate, joint_time_to, thermostat_path
@@ -134,6 +141,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.base_load = BaseLoad()
         self.pv_hourly: list[tuple[float, float]] = []
         self.tariff = Tariff(DEFAULT_IMPORT_RATE, DEFAULT_IMPORT_RATE)
+        self.live: dict[str, bool] = {"heat": False, "cool": False}
+        self.released_away: dict[str, float] = {}     # zone → ETA epoch the model lifted away for
+        self.control_log: list[dict[str, Any]] = []
         self.models: dict[str, ZoneModel] = {}
         for z in self.zones:
             prior = dict(ZONE_PRIORS.get(z[CONF_NAME], {}))
@@ -182,6 +192,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if name in self.power:
                 self.power[name].load_dict(pd)
         self.base_load.load_dict(data.get("base_load"))
+        self.live.update({k: bool(v) for k, v in (data.get("live") or {}).items() if k in self.live})
+        self.released_away = dict(data.get("released_away") or {})
+        self.control_log = list(data.get("control_log") or [])[-20:]
 
     def _store_data(self) -> dict[str, Any]:
         return {
@@ -194,6 +207,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "room_last_seen": self.room_last_seen,
             "power": {n: p.to_dict() for n, p in self.power.items()},
             "base_load": self.base_load.to_dict(),
+            "live": self.live,
+            "released_away": self.released_away,
+            "control_log": self.control_log[-20:],
         }
 
     async def async_save(self) -> None:
@@ -306,6 +322,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         outputs = dict(outputs)
         for name, pr in self._room_priority(samples, outputs).items():
             outputs[name] = {**outputs.get(name, {}), "priority": pr}
+        await self._apply_control(samples, outputs)
         if time.monotonic() - self._last_save > SAVE_EVERY_MINUTES * 60:
             await self.async_save()
         return outputs
@@ -452,6 +469,86 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "savings": round(base["cost"] - best["cost"], 3) if best and base else None,
                 "candidates": cands,
             })
+
+    # ---------------- live control (Phase 5) ----------------
+
+    async def async_set_live(self, mode: str, on: bool) -> None:
+        self.live[mode] = on
+        self._log("live" if on else "shadow", None, f"{mode}ing switched {'live' if on else 'to shadow'}")
+        await self.async_save()
+        self.async_update_listeners()
+
+    def _log(self, action: str, zone: str | None, why: str) -> None:
+        self.control_log.append({"at": dt_util.now().isoformat(), "action": action, "zone": zone, "why": why})
+        self.control_log = self.control_log[-20:]
+
+    async def _apply_control(self, samples: dict[str, Sample], outputs: dict[str, Any]) -> None:
+        """Readiness per mode, who is in charge of each floor, and the live actions."""
+        rmse = {z[CONF_NAME]: self.models[z[CONF_NAME]].rmse_1h for z in self.zones}
+        events = self.scorecard.events
+        outputs["_control"] = {
+            "live": dict(self.live),
+            "heat": mode_readiness(events, "heat", rmse),
+            "cool": mode_readiness(events, "cool", rmse),
+            "log": self.control_log[-10:],
+        }
+        sched = self.schedule or {}
+        someone_home = bool(self.eta.home)
+        now = dt_util.utcnow().timestamp()
+        for z in self.zones:
+            name = z[CONF_NAME]
+            zo = outputs.get(name) or {}
+            key = self._schedule_key(z)
+            zs = (sched.get("zones") or {}).get(name, {})
+            ret = zo.get("return") or {}
+            nb = zo.get("next_block") or {}
+            away = self._bool(SCHED_AWAY.format(key=key))
+            direction = ret.get("direction") if away else nb.get("direction")
+            ctl = self._state(z.get(CONF_CONTROL_CLIMATE))
+            zi = ZoneControlInput(
+                direction=direction if direction in ("heat", "cool") else None,
+                live_heat=self.live["heat"], live_cool=self.live["cool"],
+                tin=samples[name].tin if name in samples else None,
+                rmse=self.models[name].rmse_1h, drift_ready=bool(zo.get("drift_ready")),
+                thermostat_mode=ctl.state if ctl is not None else None,
+                recovering=self._bool(OLD_RECOVERING.format(key=key)),
+                manual=self._bool(SCHED_MANUAL.format(key=key)),
+                away=away, hold=self._bool(SCHED_HOLD),
+            )
+            ok, why = in_control(zi)
+            cp = zo.get("cost_plan") or {}
+            decision = (bool(cp.get("would_start_now")) if cp.get("status") == "ok"
+                        else bool(nb.get("would_start")))
+            control = {"in_control": ok, "reason": why, "direction": zi.direction,
+                       "decision_now": decision, "released_away_for": self.released_away.get(name)}
+            try:
+                if should_start_recovery(zi, decision) and zs:
+                    await self.hass.services.async_call(
+                        "input_boolean", "turn_on", {"entity_id": OLD_RECOVERING.format(key=key)})
+                    self._log("start_recovery", name,
+                              f"{zi.direction} for {nb.get('next_block')} ({cp.get('status') and 'solar-aware' or 'p90 lead'})")
+                    control["last_action"] = "start_recovery"
+                eta_ts = dt_util.parse_datetime(ret["eta"]).timestamp() if ret.get("eta") else None
+                if should_release_away(zi, bool(ret.get("would_start")), someone_home) and eta_ts:
+                    await self.hass.services.async_call(
+                        "input_boolean", "turn_off", {"entity_id": SCHED_AWAY.format(key=key)})
+                    self.released_away[name] = eta_ts
+                    self._log("release_away", name, f"{ret.get('who')} due {ret.get('eta')} via {ret.get('source')}")
+                    control["last_action"] = "release_away"
+                elif someone_home and name in self.released_away:
+                    self.released_away.pop(name, None)
+                elif should_rearm_away(self.released_away.get(name), now, someone_home, away):
+                    await self.hass.services.async_call(
+                        "input_boolean", "turn_on", {"entity_id": SCHED_AWAY.format(key=key)})
+                    self.released_away.pop(name, None)
+                    self._log("rearm_away", name, "nobody arrived within 90 min of the ETA")
+                    control["last_action"] = "rearm_away"
+                elif away and name in self.released_away:
+                    self.released_away.pop(name, None)     # something else put away back on
+            except HomeAssistantError as err:
+                _LOGGER.warning("thermal_model control action failed for %s: %s", name, err)
+                control["error"] = str(err)
+            outputs[name] = {**zo, "control": control}
 
     # ---------------- room priority (Phase 3.5, shadow) ----------------
 
