@@ -14,11 +14,16 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
 from .const import CONF_NAME, DOMAIN
 from .coordinator import ThermalCoordinator
 
 RATE_UNIT = "°F/h"
+
+
+def _ts(v: Any):
+    return dt_util.parse_datetime(v) if isinstance(v, str) else None
 
 
 def _r(v: Any, nd: int = 2) -> Any:
@@ -109,6 +114,24 @@ SENSORS: tuple[ThermalSensorDescription, ...] = (
         attrs=lambda z: z.get("scorecard") or {},
     ),
     ThermalSensorDescription(
+        key="return_start", translation_key="return_start",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value=lambda z: _ts((z.get("return") or {}).get("start_at")),
+        attrs=lambda z: {k: v for k, v in (z.get("return") or {}).items() if k != "start_at"},
+    ),
+    ThermalSensorDescription(
+        key="return_setback", translation_key="return_setback",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT, suggested_display_precision=1,
+        value=lambda z: (z.get("return") or {}).get("setback"),
+        attrs=lambda z: {
+            "limit": (z.get("return") or {}).get("setback_limit"),
+            "target": (z.get("return") or {}).get("target"),
+            "notice_minutes": (z.get("return") or {}).get("notice_minutes"),
+            "status": (z.get("return") or {}).get("status"),
+        },
+    ),
+    ThermalSensorDescription(
         key="model_rmse", translation_key="model_rmse",
         native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
         state_class=SensorStateClass.MEASUREMENT, suggested_display_precision=2,
@@ -129,7 +152,17 @@ async def async_setup_entry(
 ) -> None:
     coord: ThermalCoordinator = entry.runtime_data
     async_add_entities(
-        ThermalSensor(coord, zone[CONF_NAME], desc) for zone in coord.zones for desc in SENSORS
+        [ThermalSensor(coord, zone[CONF_NAME], desc) for zone in coord.zones for desc in SENSORS]
+        + [ReturnHomeSensor(coord)]
+    )
+
+
+def house_device(coord: ThermalCoordinator) -> DeviceInfo:
+    return DeviceInfo(
+        identifiers={(DOMAIN, f"{coord.config_entry.entry_id}_house")},
+        name="Thermal model House",
+        manufacturer="hass-thermal-model",
+        model="Return-home planner",
     )
 
 
@@ -170,3 +203,31 @@ class ThermalSensor(CoordinatorEntity[ThermalCoordinator], SensorEntity):
         if self.entity_description.attrs is None:
             return None
         return self.entity_description.attrs(self._zone_data)
+
+
+class ReturnHomeSensor(CoordinatorEntity[ThermalCoordinator], SensorEntity):
+    """When the first person is due home, and how the model knows."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "return_home"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _unrecorded_attributes = frozenset({"candidates", "flights", "detail"})
+
+    def __init__(self, coord: ThermalCoordinator) -> None:
+        super().__init__(coord)
+        self._attr_unique_id = f"{coord.config_entry.entry_id}_return_home"
+        self._attr_device_info = house_device(coord)
+
+    @property
+    def _r(self) -> dict[str, Any]:
+        return (self.coordinator.data or {}).get("_return", {})
+
+    @property
+    def native_value(self):
+        return _ts(self._r.get("eta"))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        r = self._r
+        return {k: r.get(k) for k in ("someone_home", "minutes", "who", "source", "detail",
+                                      "candidates", "flights", "manual_flight")}

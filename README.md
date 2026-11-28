@@ -37,6 +37,20 @@ On first setup it replays the recorder's history (default 10 days) to bootstrap.
 - Next-block targets mirror Smart Recovery exactly. In heat or cool mode the target is the block's comfort setpoint. In auto mode the band comes from your `auto_band` macro in `custom_templates/hvac.jinja`, rendered live, so the rule lives in one place.
 - Optional door/window sensors pause learning while any is open.
 
+## Return home (v0.3, shadow)
+- **ETA:** whoever is due home first. For each away person it uses their live Waze drive time; if Waze is stale it uses a straight-line estimate. Past ~600 mi a person counts as "deep away".
+- **Flights:** flights into the home airport come from the configured calendars (an event with a flight number and the airport in its title/location; the event end is the scheduled landing) or from the **Flight home** / **Flight lands** fields. Upcoming flights are handed to Flightradar24's `Add to track`, so delays and actual landing flow in. Home ETA = landing + buffer (30 min) + the live airport→home Waze drive.
+- **Recommended setback:** the deepest temperature (down to the away limits) that each floor can still recover from before the nearest person could be home, heat pump only, with a 15 % margin. A flight booked hours out allows the full away band; someone a 2-hour drive away allows much less. A humidity guard keeps cooling setbacks shallow when indoor RH is over 60 %.
+- **Return recovery start:** when to begin recovering, so each floor reaches the setpoint of the block active at the arrival time (p90 lead).
+
+| Entity | Meaning |
+|---|---|
+| `sensor.thermal_model_house_return_home` | Timestamp of the earliest arrival; attributes `who`, `source` (drive / drive_estimate / flight), `minutes`, `flights`, `candidates` |
+| `text.thermal_model_house_flight_home`, `datetime.thermal_model_house_flight_lands_scheduled`, `button.thermal_model_house_clear_flight` | Enter a flight by hand |
+| `sensor.thermal_model_<zone>_return_recovery_start` | When recovery for the return would begin |
+| `sensor.thermal_model_<zone>_recommended_setback` | Deepest safe setback given the notice time |
+| `binary_sensor.thermal_model_<zone>_would_recover_for_return_now` | Shadow signal |
+
 ## Services
 - `thermal_model.predict`: `zone`, `target`, `mode` (heat / heat_aux / cool / off), optional `other_zones_mode` and `max_minutes`. Returns minutes with p10/p90.
 - `thermal_model.backfill`: replays N days of recorder history.

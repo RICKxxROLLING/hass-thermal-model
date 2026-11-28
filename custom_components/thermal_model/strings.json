@@ -94,6 +94,15 @@
       },
       "scorecard": {
         "name": "Recovery prediction error"
+      },
+      "return_start": {
+        "name": "Return recovery start"
+      },
+      "return_setback": {
+        "name": "Recommended setback"
+      },
+      "return_home": {
+        "name": "Return home"
       }
     },
     "binary_sensor": {
@@ -102,6 +111,24 @@
       },
       "would_start_recovery": {
         "name": "Would pre-condition now"
+      },
+      "would_start_return": {
+        "name": "Would recover for return now"
+      }
+    },
+    "text": {
+      "flight_home": {
+        "name": "Flight home"
+      }
+    },
+    "datetime": {
+      "flight_lands": {
+        "name": "Flight lands (scheduled)"
+      }
+    },
+    "button": {
+      "clear_flight": {
+        "name": "Clear flight"
       }
     }
   },

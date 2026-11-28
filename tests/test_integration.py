@@ -142,3 +142,65 @@ async def test_setup_entities_predict_and_backfill(hass: HomeAssistant) -> None:
     assert hass.states.get("climate.upstairs").attributes["temperature"] == 69
 
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_flight_return_plan(hass: HomeAssistant) -> None:
+    set_beach_states(hass, up_running="", up=61.0, down=61.0)
+    hass.config.latitude, hass.config.longitude = 36.368, -75.827
+    for floor in ("upstairs", "downstairs"):
+        hass.states.async_set(f"input_number.hvac_{floor}_heat_away", "60")
+        hass.states.async_set(f"input_number.hvac_{floor}_cool_away", "78")
+        for b in ("wake", "day", "sleep"):
+            hass.states.async_set(f"input_number.hvac_{floor}_cool_{b}", "69")
+    starts = {"wake": "06:00", "day": "09:00", "evening": "18:00", "sleep": "21:30"}
+    today = dt_util.now().date().isoformat()
+    for b, hhmm in starts.items():
+        st = hass.states.get(f"binary_sensor.hvac_block_{b}")
+        hass.states.async_set(st.entity_id, st.state, {**st.attributes, "after": f"{today}T{hhmm}:00"})
+    # Everyone deep away (Nevis); Waze can't route
+    for person, tracker in (("person.riley_hire", "device_tracker.rileys_iphone"),
+                            ("person.heather", "device_tracker.heather_hire_iphone"),
+                            ("person.steve", "device_tracker.iphone_main")):
+        hass.states.async_set(person, "not_home")
+        hass.states.async_set(tracker, "not_home", {"latitude": 17.13, "longitude": -62.59})
+    hass.states.async_set("sensor.waze_korf_to_beach", "123")
+
+    entry = MockConfigEntry(domain=DOMAIN, data=BEACH_DEFAULTS, unique_id=DOMAIN)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    rh = hass.states.get("sensor.thermal_model_house_return_home")
+    assert rh is not None, sorted(s for s in hass.states.async_entity_ids() if "thermal" in s)
+    assert rh.state == "unknown"                         # deep away, no flight
+    sb = hass.states.get("sensor.thermal_model_upstairs_recommended_setback")
+    print("setback with nobody due", sb.state, dict(sb.attributes))
+
+    lands = dt_util.now() + timedelta(hours=5)
+    await hass.services.async_call("text", "set_value",
+                                   {"entity_id": "text.thermal_model_house_flight_home", "value": "aa 1234"},
+                                   blocking=True)
+    await hass.services.async_call("datetime", "set_value",
+                                   {"entity_id": "datetime.thermal_model_house_flight_lands_scheduled",
+                                    "datetime": lands.isoformat()}, blocking=True)
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=15))
+    await hass.async_block_till_done()
+    rh = hass.states.get("sensor.thermal_model_house_return_home")
+    print("return home", rh.state, {k: rh.attributes.get(k) for k in ("who", "source", "minutes")})
+    assert rh.attributes["source"] == "flight" and rh.attributes["who"] == "flight AA1234"
+    expect = lands + timedelta(minutes=30 + 123)
+    assert abs(dt_util.parse_datetime(rh.state) - expect) < timedelta(minutes=2)
+    start = hass.states.get("sensor.thermal_model_upstairs_return_recovery_start")
+    print("return start", start.state, dict(start.attributes))
+    assert start.attributes["source"] == "flight" and start.attributes["target"] is not None
+    sb = hass.states.get("sensor.thermal_model_upstairs_recommended_setback")
+    print("setback with flight", sb.state, dict(sb.attributes))
+    ws = hass.states.get("binary_sensor.thermal_model_upstairs_would_recover_for_return_now")
+    assert ws.state in ("on", "off")
+
+    await hass.services.async_call("button", "press",
+                                   {"entity_id": "button.thermal_model_house_clear_flight"}, blocking=True)
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=40))
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.thermal_model_house_return_home").state == "unknown"
+    assert await hass.config_entries.async_unload(entry.entry_id)

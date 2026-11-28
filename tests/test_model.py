@@ -260,3 +260,44 @@ def test_scorecard_head_to_head():
     sc.observe("up", t + 60, 60.0, True, False, "heat", 66.0, False, 30.0)
     sc.observe("up", t + 120, 60.5, True, False, "heat", 68.0, True, None)
     assert "up" not in sc.active and sc.stats("up")["recoveries"] == 1
+
+
+# ---------------- Phase 3: return-home ETA ----------------
+
+def test_eta_flights_and_drives():
+    from thermal_model.eta import (
+        Flight, Person, apply_tracking, flights_from_events, house_eta, normalise_flight,
+    )
+    assert normalise_flight("aa 1234") == "AA1234"
+    assert normalise_flight("Flight B6-123 to Norfolk") == "B6123"
+    now = datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc).timestamp()
+    evs = [
+        {"summary": "Flight AA 1234 CLT to ORF", "start": "2026-12-04T14:00:00-05:00",
+         "end": "2026-12-04T15:20:00-05:00", "location": "Charlotte"},
+        {"summary": "Flight AA 999 ORF to CLT", "start": "2026-12-01T09:00:00-05:00",
+         "end": "2026-12-01T10:20:00-05:00"},                       # outbound: not ours
+        {"summary": "Dentist", "start": "2026-12-04T09:00:00-05:00", "end": "2026-12-04T10:00:00-05:00"},
+    ]
+    fl = flights_from_events(evs, ("ORF", "KORF", "NORFOLK"))
+    assert [f.number for f in fl] == ["AA1234"]
+    # Flightradar24 says it's 25 min late
+    sched = fl[0].scheduled_arrival
+    apply_tracking(fl[0], [{"flight_number": "AA1234", "time_scheduled_arrival": sched,
+                            "time_estimated_arrival": sched + 25 * 60, "airport_destination_code_iata": "ORF"}])
+    assert fl[0].tracked and fl[0].arrival == sched + 25 * 60
+
+    far = [Person("Riley", False, None, None, 2400.0), Person("Heather", False, None, None, 2400.0)]
+    e = house_eta(now, far, fl, airport_drive_minutes=123)
+    assert e.source == "flight"
+    assert abs(e.eta - (sched + (25 + 30 + 123) * 60)) < 1
+
+    # Someone driving who'll beat the flight wins
+    near = far + [Person("Steve", False, 95.0, 2.0, 140.0)]
+    e2 = house_eta(now, near, fl, airport_drive_minutes=123)
+    assert e2.who == "Steve" and e2.source == "drive"
+    # Stale Waze → distance estimate
+    stale = [Person("Steve", False, 95.0, 300.0, 140.0)]
+    assert house_eta(now, stale, [], 123).source == "drive_estimate"
+    # Deep away with no flight → no ETA; anyone home → home
+    assert house_eta(now, far, [], 123).eta is None
+    assert house_eta(now, far + [Person("Heather", True)], fl, 123).home

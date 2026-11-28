@@ -34,6 +34,12 @@ from .const import (
     CONF_ZONES, DOMAIN, LEARN_EVERY_MINUTES, READY_MAX_RMSE, READY_MIN_MODE_SAMPLES, READY_MIN_UPDATES,
     SAMPLE_SECONDS, SAVE_EVERY_MINUTES, STORAGE_VERSION, WINDOW_MINUTES, ZONE_PRIORS,
 )
+from .const import (
+    CALENDAR_LOOKAHEAD_HOURS, CALENDAR_REFRESH_MINUTES, CONF_AIRPORT_DRIVE, CONF_AIRPORTS,
+    CONF_FLIGHT_CALENDARS, CONF_LANDING_BUFFER, CONF_PEOPLE, FR24_ADD, FR24_TRACK_WITHIN_HOURS,
+    FR24_TRACKED, HUMIDITY_GUARD_RH, SCHED_AWAY_COOL, SCHED_AWAY_HEAT,
+)
+from .eta import Eta, Flight, Person, apply_tracking, flights_from_events, haversine_km, house_eta, normalise_flight
 from .forecast import Forecast, hour_of
 from .model import Inputs, Setpoint, ZoneModel, joint_simulate, joint_time_to, thermostat_path
 from .scorecard import Scorecard, old_linear_minutes
@@ -102,6 +108,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Entries created before v0.2 have no forecast key; give them the Beach default.
         self.cfg.setdefault(CONF_FORECAST, BEACH_DEFAULTS[CONF_FORECAST])
         self.cfg.setdefault(CONF_OPENINGS, [])
+        for key in (CONF_PEOPLE, CONF_AIRPORT_DRIVE, CONF_FLIGHT_CALENDARS, CONF_AIRPORTS, CONF_LANDING_BUFFER):
+            self.cfg.setdefault(key, BEACH_DEFAULTS[key])
         self.zones: list[dict[str, Any]] = self.cfg[CONF_ZONES]
         self.models: dict[str, ZoneModel] = {}
         for z in self.zones:
@@ -125,6 +133,12 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.schedule: dict[str, Any] = {}
         self.scorecard = Scorecard(keep=SCORECARD_KEEP, min_gap=SCORECARD_MIN_GAP,
                                    max_minutes=SCORECARD_MAX_MINUTES)
+        self.manual_flight: dict[str, Any] = {"number": None, "scheduled": None}
+        self.calendar_flights: list[Flight] = []
+        self._calendar_at = 0.0
+        self._fr24_requested: dict[str, float] = {}
+        self.eta: Eta = Eta()
+        self.flights: list[Flight] = []
 
     # ---------------- persistence ----------------
 
@@ -136,6 +150,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.backfilled_at = data.get("backfilled_at")
         self.backfill_summary = data.get("backfill_summary", {})
         self.scorecard.load_dict(data.get("scorecard"))
+        self.manual_flight = data.get("manual_flight") or self.manual_flight
 
     def _store_data(self) -> dict[str, Any]:
         return {
@@ -143,6 +158,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "backfilled_at": self.backfilled_at,
             "backfill_summary": self.backfill_summary,
             "scorecard": self.scorecard.to_dict(),
+            "manual_flight": self.manual_flight,
         }
 
     async def async_save(self) -> None:
@@ -230,6 +246,11 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         if time.monotonic() - self._forecast_at > FORECAST_REFRESH_MINUTES * 60 or self.forecast_raw is None:
             await self._refresh_forecast()
+        if time.monotonic() - self._calendar_at > CALENDAR_REFRESH_MINUTES * 60:
+            await self._refresh_calendar_flights()
+        self.flights = self._current_flights()
+        await self._request_fr24_tracking()
+        self.eta = self._house_eta()
 
         if self.data is None or self._outputs_dirty or learn_tick or new_recovery:
             self._outputs_dirty = False
@@ -267,6 +288,102 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if fc:
             self.forecast_raw = fc
 
+    # ---------------- return home: people, flights, ETA ----------------
+
+    async def _refresh_calendar_flights(self) -> None:
+        self._calendar_at = time.monotonic()
+        cals = [c for c in (self.cfg.get(CONF_FLIGHT_CALENDARS) or []) if self.hass.states.get(c)]
+        if not cals:
+            self.calendar_flights = []
+            return
+        try:
+            resp = await self.hass.services.async_call(
+                "calendar", "get_events",
+                {"entity_id": cals, "start_date_time": (dt_util.now() - timedelta(hours=12)).isoformat(),
+                 "end_date_time": (dt_util.now() + timedelta(hours=CALENDAR_LOOKAHEAD_HOURS)).isoformat()},
+                blocking=True, return_response=True,
+            )
+        except (HomeAssistantError, ValueError) as err:
+            _LOGGER.debug("Calendar fetch failed: %s", err)
+            return
+        events = [ev for cal in (resp or {}).values() for ev in (cal or {}).get("events", [])]
+        self.calendar_flights = flights_from_events(events, tuple(self.cfg.get(CONF_AIRPORTS) or ()))
+
+    def _tracked_fr24(self) -> list[dict]:
+        st = self._state(FR24_TRACKED)
+        return list(st.attributes.get("flights") or []) if st is not None else []
+
+    def _current_flights(self) -> list[Flight]:
+        flights: list[Flight] = []
+        mf = self.manual_flight or {}
+        if mf.get("number"):
+            flights.append(Flight(number=mf["number"], scheduled_arrival=mf.get("scheduled"), source="manual"))
+        seen = {f.number for f in flights}
+        flights += [Flight(**{**f.__dict__}) for f in self.calendar_flights if f.number not in seen]
+        tracked = self._tracked_fr24()
+        return [apply_tracking(f, tracked) for f in flights]
+
+    async def _request_fr24_tracking(self) -> None:
+        """Ask Flightradar24 to track an upcoming flight home (once per 30 min per flight)."""
+        if self.hass.states.get(FR24_ADD) is None:
+            return
+        now = dt_util.utcnow().timestamp()
+        for f in self.flights:
+            if f.tracked:
+                continue
+            arr = f.arrival
+            if arr is not None and not (now - 3600 < arr < now + FR24_TRACK_WITHIN_HOURS * 3600):
+                continue
+            if now - self._fr24_requested.get(f.number, 0) < 1800:
+                continue
+            self._fr24_requested[f.number] = now
+            try:
+                await self.hass.services.async_call(
+                    "text", "set_value", {"entity_id": FR24_ADD, "value": f.number}, blocking=True)
+            except (HomeAssistantError, ValueError) as err:
+                _LOGGER.debug("Flightradar24 track request failed: %s", err)
+
+    def _people(self) -> list[Person]:
+        now = dt_util.utcnow()
+        out = []
+        for p in self.cfg.get(CONF_PEOPLE) or []:
+            pst = self._state(p.get("person"))
+            home = pst is not None and pst.state == "home"
+            waze = self._state(p.get("waze"))
+            wm = _num(waze.state) if waze is not None else None
+            age = ((now - (waze.last_reported or waze.last_updated)).total_seconds() / 60
+                   if waze is not None else None)
+            trk = self._state(p.get("tracker"))
+            dist = None
+            if trk is not None:
+                lat, lon = _num(trk.attributes.get("latitude")), _num(trk.attributes.get("longitude"))
+                if lat is not None and lon is not None:
+                    dist = haversine_km(lat, lon, self.hass.config.latitude, self.hass.config.longitude)
+            out.append(Person(name=p.get("name") or p.get("person"), home=home, waze_minutes=wm,
+                              waze_age_minutes=age, distance_km=dist))
+        return out
+
+    def _house_eta(self) -> Eta:
+        people = self._people()
+        if not people:
+            return Eta()
+        return house_eta(
+            dt_util.utcnow().timestamp(), people, self.flights,
+            self._value(self.cfg.get(CONF_AIRPORT_DRIVE)),
+            landing_buffer=float(self.cfg.get(CONF_LANDING_BUFFER) or 30),
+        )
+
+    def set_manual_flight(self, number: str | None = None, scheduled: float | None = None,
+                          clear: bool = False) -> None:
+        if clear:
+            self.manual_flight = {"number": None, "scheduled": None}
+        else:
+            if number is not None:
+                self.manual_flight["number"] = normalise_flight(number) if number.strip() else None
+            if scheduled is not None:
+                self.manual_flight["scheduled"] = scheduled
+        self._outputs_dirty = True
+
     # ---------------- schedule (read-only mirror of Smart Recovery) ----------------
 
     def _schedule_key(self, z: dict[str, Any]) -> str:
@@ -293,6 +410,14 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if block is None or end is None:
             return {}
         nb = NEXT_BLOCK[block]
+        starts: dict[str, int] = {}
+        for b in BLOCKS:
+            st = self._state(SCHED_BLOCK.format(block=b))
+            after = st.attributes.get("after") if st is not None else None
+            t = dt_util.parse_datetime(str(after)) if after else None
+            if t is not None:
+                t = dt_util.as_local(t)
+                starts[b] = t.hour * 60 + t.minute
         out: dict[str, Any] = {
             "block": block,
             "next_block": nb,
@@ -300,26 +425,34 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "minutes_left": max(0.0, (end - now).total_seconds() / 60.0),
             "hold": self._bool(SCHED_HOLD),
             "max_lead": self._value(SCHED_MAX_LEAD) or 120.0,
+            "starts": starts,
             "zones": {},
         }
         for z in self.zones:
             key = self._schedule_key(z)
             ctl = self._state(z.get(CONF_CONTROL_CLIMATE))
             mode = ctl.state if ctl is not None else None
-            band = None
+            bands: dict[str, tuple[float, float] | None] = {}
             if mode == "heat_cool":
-                try:
-                    raw = Template(SCHED_AUTO_BAND.format(key=key, block=nb), self.hass).async_render(
-                        parse_result=False)
-                    lo, hi = (float(v) for v in str(raw).split(","))
-                    band = (lo, hi)
-                except (TemplateError, ValueError, TypeError) as err:
-                    _LOGGER.debug("auto_band render failed for %s: %s", key, err)
+                for b in BLOCKS:
+                    try:
+                        raw = Template(SCHED_AUTO_BAND.format(key=key, block=b), self.hass).async_render(
+                            parse_result=False)
+                        lo, hi = (float(v) for v in str(raw).split(","))
+                        bands[b] = (lo, hi)
+                    except (TemplateError, ValueError, TypeError) as err:
+                        _LOGGER.debug("auto_band render failed for %s/%s: %s", key, b, err)
+                        bands[b] = None
+            band = bands.get(nb)
             out["zones"][z[CONF_NAME]] = {
                 "key": key,
                 "mode": mode,
                 "setpoint": self._value(SCHED_SETPOINT.format(key=key, block=nb)),
                 "band": band,
+                "bands": bands,
+                "setpoints": {b: self._value(SCHED_SETPOINT.format(key=key, block=b)) for b in BLOCKS},
+                "away_heat": self._value(SCHED_AWAY_HEAT.format(key=key)),
+                "away_cool": self._value(SCHED_AWAY_COOL.format(key=key)),
                 "manual": self._bool(SCHED_MANUAL.format(key=key)),
                 "away": self._bool(SCHED_AWAY.format(key=key)),
                 "old_lead": self._value(OLD_LEAD.format(key=key, block=nb)),
@@ -482,6 +615,156 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             plans.append(Setpoint(start, "heat_cool", low=band[0], high=band[1]))
         return plans
 
+    # ---------------- return-home planning ----------------
+
+    @staticmethod
+    def _block_at(sched: dict[str, Any], epoch: float | None) -> str | None:
+        starts = sched.get("starts") or {}
+        if epoch is None or not starts:
+            return None
+        local = dt_util.as_local(datetime.fromtimestamp(epoch, tz=dt_util.UTC))
+        tod = local.hour * 60 + local.minute
+        order = sorted(starts.items(), key=lambda kv: kv[1])
+        cur = order[-1][0]
+        for b, m in order:
+            if m <= tod:
+                cur = b
+        return cur
+
+    @staticmethod
+    def _block_target(zs: dict[str, Any], block: str | None, tin: float, tout: float | None
+                      ) -> tuple[str | None, float | None, float]:
+        """(direction, target, °F needed) to be comfortable for `block`, like Smart Recovery."""
+        if block is None:
+            return None, None, 0.0
+        mode = zs.get("mode")
+        c = (zs.get("setpoints") or {}).get(block)
+        band = (zs.get("bands") or {}).get(block)
+        if mode == "heat" and c is not None:
+            return "heat", c, max(0.0, c - tin)
+        if mode == "cool" and c is not None:
+            return "cool", c, max(0.0, tin - c)
+        if mode == "heat_cool" and band is not None:
+            lo, hi = band
+            if tin > hi:
+                return "cool", hi, tin - hi
+            if tout is not None and tout >= hi:
+                return "cool", hi, 0.0
+            return "heat", lo, max(0.0, lo - tin)
+        return None, None, 0.0
+
+    def _deepest_setback(
+        self, samples: dict[str, Sample], fc: Forecast | None,
+        targets: dict[str, tuple[str, float, float]], notice_min: float | None,
+    ) -> dict[str, float]:
+        """Deepest setback per zone that still recovers within `notice_min`, heat pump only.
+
+        targets: zone -> (direction, comfort target, away limit). Zones share
+        one depth fraction because the open stair makes them recover together.
+        """
+        if not targets:
+            return {}
+        if notice_min is None:
+            return {z: lim for z, (_d, _t, lim) in targets.items()}
+        horizon = int(min(max(notice_min, 0.0), 1440.0) * 0.85)   # 15 % safety margin
+        if horizon <= 0:
+            return {z: t for z, (_d, t, _l) in targets.items()}
+
+        def start(f: float) -> dict[str, float]:
+            tins = {n: s.tin for n, s in samples.items()}
+            tins.update({z: t + f * (lim - t) for z, (_d, t, lim) in targets.items()})
+            return tins
+
+        stages = {z: self._stage(d) for z, (d, _t, _l) in targets.items()}
+        fn = self._inputs_fn(samples, fc, stages)
+
+        def ok(f: float) -> bool:
+            temps, _ = joint_simulate(self.models, start(f), fn, horizon)
+            return all((temps[z] >= t - 0.2) if d == "heat" else (temps[z] <= t + 0.2)
+                       for z, (d, t, _l) in targets.items())
+
+        if ok(1.0):
+            f = 1.0
+        else:
+            lo, hi = 0.0, 1.0
+            for _ in range(6):
+                mid = (lo + hi) / 2
+                if ok(mid):
+                    lo = mid
+                else:
+                    hi = mid
+            f = lo
+        return {z: round(t + f * (lim - t), 1) for z, (_d, t, lim) in targets.items()}
+
+    def _return_plan(self, samples: dict[str, Sample], sched: dict[str, Any], fc: Forecast | None,
+                     tins: dict[str, float | None], have_all: bool, out: dict[str, Any]) -> None:
+        eta = self.eta
+        now = dt_util.utcnow().timestamp()
+
+        def iso(ts: float | None) -> str | None:
+            return datetime.fromtimestamp(ts, tz=dt_util.UTC).isoformat() if ts else None
+
+        out["_return"] = {
+            "someone_home": eta.home, "eta": iso(eta.eta), "minutes": eta.minutes,
+            "who": eta.who, "source": eta.source, "detail": eta.detail,
+            "candidates": eta.candidates, "flights": [f.to_dict() for f in self.flights],
+            "manual_flight": self.manual_flight,
+        }
+        if eta.home or not have_all or not sched:
+            for z in self.zones:
+                out[z[CONF_NAME]]["return"] = {"status": "someone home" if eta.home else "no plan"}
+            return
+        block = self._block_at(sched, eta.eta)
+        targets: dict[str, tuple[str | None, float | None, float]] = {}
+        for z in self.zones:
+            name = z[CONF_NAME]
+            zs = sched["zones"].get(name, {})
+            targets[name] = self._block_target(zs, block or sched["next_block"], tins[name], samples[name].tout)
+        stages = {n: self._stage(d if need > 0 else None) for n, (d, _t, need) in targets.items()}
+        fn = self._inputs_fn(samples, fc, stages)
+
+        setback_targets: dict[str, tuple[str, float, float]] = {}
+        for z in self.zones:
+            name = z[CONF_NAME]
+            zs = sched["zones"].get(name, {})
+            d, t, _need = targets[name]
+            if d == "heat" and t is not None and zs.get("away_heat") is not None:
+                setback_targets[name] = ("heat", t, min(zs["away_heat"], t))
+            elif d == "cool" and t is not None and zs.get("away_cool") is not None:
+                lim = max(zs["away_cool"], t)
+                rh = samples[name].rh
+                if rh is not None and rh > HUMIDITY_GUARD_RH:
+                    lim = min(lim, t + 3.0)       # keep the coil running in a humid empty house
+                setback_targets[name] = ("cool", t, lim)
+        notice = eta.minutes if eta.eta is not None else None
+        setbacks = self._deepest_setback(samples, fc, setback_targets, notice)
+
+        for z in self.zones:
+            name = z[CONF_NAME]
+            d, t, need = targets[name]
+            plan: dict[str, Any] = {
+                "status": "planned" if eta.eta else "nobody due home",
+                "eta": iso(eta.eta), "who": eta.who, "source": eta.source,
+                "block_at_arrival": block, "direction": d if need > 0 else None,
+                "target": t, "needed": round(need, 2), "notice_minutes": notice,
+                "setback": setbacks.get(name),
+                "setback_limit": setback_targets.get(name, (None, None, None))[2],
+                "lead": 0, "lead_p90": 0, "start_at": None, "would_start": False,
+            }
+            if eta.eta is not None and need > 0 and t is not None:
+                res = joint_time_to(self.models, tins, fn, name, t, 1440, draws=20)
+                lead90 = res["p90"] or res["minutes"]
+                plan.update(lead=res["minutes"], lead_p10=res["p10"], lead_p90=res["p90"])
+                if lead90 is not None:
+                    start_at = eta.eta - lead90 * 60
+                    plan["start_at"] = iso(start_at)
+                    plan["would_start"] = (not sched.get("hold")) and now >= start_at
+                else:
+                    plan["start_at"] = iso(now)
+                    plan["would_start"] = not sched.get("hold")
+                    plan["unreachable"] = True
+            out[name]["return"] = plan
+
     def _compute_outputs(self, samples: dict[str, Sample], sched: dict[str, Any] | None = None) -> dict[str, Any]:
         sched = sched or {}
         out: dict[str, Any] = {}
@@ -602,6 +885,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     nb["start_by"] = start_by.isoformat()
                     nb["would_start"] = blocked is None and 0 < sched["minutes_left"] <= eff
                 zo["next_block"] = nb
+
+        # ---- return home (shadow): when to start, and how deep the setback may go ----
+        self._return_plan(samples, sched, fc, tins, have_all, out)
 
         # ---- predicted path: thermostat plan simulated against the forecast ----
         if have_all:

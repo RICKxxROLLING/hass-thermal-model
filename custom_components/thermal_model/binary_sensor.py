@@ -22,6 +22,7 @@ async def async_setup_entry(
     async_add_entities(
         [ModelReady(coord, z[CONF_NAME]) for z in coord.zones]
         + [WouldStart(coord, z[CONF_NAME]) for z in coord.zones]
+        + [WouldStartReturn(coord, z[CONF_NAME]) for z in coord.zones]
     )
 
 
@@ -92,3 +93,29 @@ class WouldStart(CoordinatorEntity[ThermalCoordinator], BinarySensorEntity):
             "old_recovering": nb.get("old_recovering"),
             "blocked_by": nb.get("blocked_by"),
         }
+
+
+class WouldStartReturn(CoordinatorEntity[ThermalCoordinator], BinarySensorEntity):
+    """On when the new model would be recovering this zone for someone's return (shadow only)."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "would_start_return"
+
+    def __init__(self, coord: ThermalCoordinator, zone: str) -> None:
+        super().__init__(coord)
+        self.zone = zone
+        self._attr_unique_id = f"{coord.config_entry.entry_id}_{zone}_would_start_return".lower()
+        self._attr_device_info = zone_device(coord, zone)
+
+    @property
+    def _plan(self) -> dict[str, Any]:
+        return (self.coordinator.data or {}).get(self.zone, {}).get("return") or {}
+
+    @property
+    def is_on(self) -> bool:
+        return bool(self._plan.get("would_start"))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        p = self._plan
+        return {k: p.get(k) for k in ("eta", "who", "source", "start_at", "target", "lead_p90", "status")}

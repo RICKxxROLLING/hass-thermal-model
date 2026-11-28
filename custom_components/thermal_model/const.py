@@ -4,7 +4,7 @@ from __future__ import annotations
 
 DOMAIN = "thermal_model"
 STORAGE_VERSION = 1
-PLATFORMS = ["sensor", "binary_sensor"]
+PLATFORMS = ["sensor", "binary_sensor", "text", "datetime", "button"]
 
 SAMPLE_SECONDS = 60
 LEARN_EVERY_MINUTES = 5
@@ -27,6 +27,11 @@ CONF_IRRADIANCE = "irradiance"
 CONF_ZONES = "zones"
 CONF_FORECAST = "forecast"                    # weather entity with hourly forecasts
 CONF_OPENINGS = "openings"                    # door/window binary_sensors; learning pauses while open
+CONF_PEOPLE = "people"                        # [{name, person, tracker, waze}]
+CONF_AIRPORT_DRIVE = "airport_drive"          # Waze sensor: home airport → home
+CONF_FLIGHT_CALENDARS = "flight_calendars"
+CONF_AIRPORTS = "airports"                    # codes/names that count as "home airport"
+CONF_LANDING_BUFFER = "landing_buffer"        # minutes wheels-down → driving away
 
 # Per-zone keys
 CONF_NAME = "name"
@@ -46,6 +51,18 @@ BEACH_DEFAULTS = {
     CONF_IRRADIANCE: "sensor.weather_station_irradiance",
     CONF_FORECAST: "weather.forecast_beach",
     CONF_OPENINGS: [],
+    CONF_PEOPLE: [
+        {"name": "Riley", "person": "person.riley_hire", "tracker": "device_tracker.rileys_iphone",
+         "waze": "sensor.waze_riley_to_beach"},
+        {"name": "Heather", "person": "person.heather", "tracker": "device_tracker.heather_hire_iphone",
+         "waze": "sensor.waze_heather_to_beach"},
+        {"name": "Steve", "person": "person.steve", "tracker": "device_tracker.iphone_main",
+         "waze": "sensor.waze_steve_to_beach"},
+    ],
+    CONF_AIRPORT_DRIVE: "sensor.waze_korf_to_beach",
+    CONF_FLIGHT_CALENDARS: ["calendar.family", "calendar.personal"],
+    CONF_AIRPORTS: ["ORF", "KORF", "NORFOLK"],
+    CONF_LANDING_BUFFER: 30,
     CONF_ZONES: [
         {
             CONF_NAME: "Upstairs",
@@ -103,3 +120,13 @@ OLD_OUTDOOR = "sensor.hvac_outdoor_reference"
 SCORECARD_KEEP = 60
 SCORECARD_MIN_GAP = 1.0        # °F between indoor and target for a run to count as a recovery
 SCORECARD_MAX_MINUTES = 600
+
+# ---- Phase 3: return home ----
+SCHED_AWAY_HEAT = "input_number.hvac_{key}_heat_away"
+SCHED_AWAY_COOL = "input_number.hvac_{key}_cool_away"
+FR24_ADD = "text.flightradar24_add_to_track"
+FR24_TRACKED = "sensor.flightradar24_additional_tracked"
+CALENDAR_REFRESH_MINUTES = 15
+CALENDAR_LOOKAHEAD_HOURS = 72
+FR24_TRACK_WITHIN_HOURS = 18
+HUMIDITY_GUARD_RH = 60.0
