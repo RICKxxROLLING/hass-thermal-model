@@ -10,7 +10,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import CONF_NAME, READY_MAX_RMSE, READY_MIN_UPDATES
+from .const import CONF_NAME, READY_MAX_RMSE, READY_MIN_MODE_SAMPLES, READY_MIN_UPDATES
 from .coordinator import ThermalCoordinator
 from .sensor import zone_device
 
@@ -44,6 +44,12 @@ class ModelReady(CoordinatorEntity[ThermalCoordinator], BinarySensorEntity):
         return {
             "needs_updates": READY_MIN_UPDATES,
             "needs_rmse_below": READY_MAX_RMSE,
+            "needs_mode_samples": READY_MIN_MODE_SAMPLES,
+            "heat_ready": z.get("heat_ready"),
+            "aux_ready": z.get("aux_ready"),
+            "cool_ready": z.get("cool_ready"),
+            "drift_ready": z.get("drift_ready"),
+            "samples": z.get("samples"),
             "updates": z.get("updates"),
             "rmse_1h": z.get("rmse_1h"),
             "backfilled_at": meta.get("backfilled_at"),

@@ -15,6 +15,9 @@ SAVE_EVERY_MINUTES = 15
 
 READY_MIN_UPDATES = 300
 READY_MAX_RMSE = 1.0
+# Active-mode evidence needed before a mode's predictions count as ready
+# (weighted 20-minute windows, ~12 h of runtime).
+READY_MIN_MODE_SAMPLES = 36
 
 # Global input keys
 CONF_OUTDOOR_TEMP = "outdoor_temperature"
@@ -47,7 +50,7 @@ BEACH_DEFAULTS = {
             CONF_HUMIDITY: "sensor.upstairs_humidity",
             CONF_BOUNDARY: None,
             # 3rd floor: heavy east glazing, vaulted 9→14 ft, roof exposure
-            CONF_SOLAR_PRIOR: {"e": 1.2, "s": 0.6, "w": 0.6, "n": 0.2},
+            CONF_SOLAR_PRIOR: {"e": 1.2, "s": 0.6, "w": 0.6, "n": 0.15},
         },
         {
             CONF_NAME: "Downstairs",
@@ -57,7 +60,7 @@ BEACH_DEFAULTS = {
             CONF_HUMIDITY: "sensor.downstairs_humidity",
             # 1st-floor garage / pump room side
             CONF_BOUNDARY: "sensor.basement_temperature_2",
-            CONF_SOLAR_PRIOR: {"e": 0.8, "s": 0.4, "w": 0.4, "n": 0.2},
+            CONF_SOLAR_PRIOR: {"e": 0.8, "s": 0.4, "w": 0.4, "n": 0.15},
         },
     ],
 }

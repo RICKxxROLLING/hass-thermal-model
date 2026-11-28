@@ -60,7 +60,7 @@ DEFAULT_PRIOR: dict[str, tuple[float, float]] = {
     "solar_e": (0.8, 1.0),
     "solar_s": (0.6, 1.0),
     "solar_w": (0.5, 1.0),
-    "solar_n": (0.2, 0.5),
+    "solar_n": (0.15, 0.2),   # north glass only sees diffuse light; keep it on a short leash
     "hp_10": (1.2, 1.5),
     "hp_25": (1.6, 1.5),
     "hp_40": (2.2, 1.5),
@@ -82,6 +82,7 @@ _NONNEG = ("envelope", "wind", "coupling", "boundary", "solar_e", "solar_s",
            "solar_w", "solar_n", "aux")
 _MIN_HP = 0.2
 _MAX_COOL = -0.2
+_MAX_SOLAR = 3.0   # °F/h per kW/m²; above this the fit is aliasing time of day
 
 
 def hat(x: float, knots: tuple[float, ...]) -> list[float]:
@@ -240,6 +241,9 @@ class ZoneModel:
         for n in _NONNEG:
             i = IDX[n]
             self.theta[i] = max(self.theta[i], 0.0)
+        for face in ("e", "s", "w", "n"):
+            i = IDX[f"solar_{face}"]
+            self.theta[i] = min(self.theta[i], _MAX_SOLAR)
         for k in HP_KNOTS:
             i = IDX[f"hp_{int(k)}"]
             self.theta[i] = max(self.theta[i], _MIN_HP)

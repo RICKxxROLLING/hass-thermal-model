@@ -26,7 +26,7 @@ On first setup it replays the recorder's history (default 10 days) to bootstrap.
 | `sensor.thermal_model_<zone>_cooling_rate` | °F/h right now |
 | `sensor.thermal_model_<zone>_hvac_stage` | idle / heat_pump / heat_pump_aux / aux_only / cooling |
 | `sensor.thermal_model_<zone>_model_1_hour_error` | Rolling RMSE of 1-hour replays (diagnostic; learned params in attributes) |
-| `binary_sensor.thermal_model_<zone>_model_ready` | ≥ 300 updates and 1-hour RMSE ≤ 1 °F |
+| `binary_sensor.thermal_model_<zone>_model_ready` | Fit is good (≥ 300 updates, 1-hour RMSE ≤ 1 °F) **and** the current season's mode has ≥ 36 windows (~12 h) of runtime. Attributes break out heat / aux / cool / drift readiness |
 
 ## Services
 - `thermal_model.predict`: `zone`, `target`, `mode` (heat / heat_aux / cool / off), optional `other_zones_mode` and `max_minutes`. Returns minutes with p10/p90.

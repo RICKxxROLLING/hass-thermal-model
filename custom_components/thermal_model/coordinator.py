@@ -24,7 +24,7 @@ from .const import (
     BACKFILL_DAYS, BUFFER_MINUTES, CONF_BOUNDARY, CONF_CONTROL_CLIMATE,
     CONF_EQUIPMENT_CLIMATE, CONF_HISTORY_TEMPERATURE, CONF_HUMIDITY, CONF_IRRADIANCE,
     CONF_NAME, CONF_OUTDOOR_TEMP, CONF_SOLAR_PRIOR, CONF_TEMPERATURE, CONF_WIND,
-    CONF_ZONES, DOMAIN, LEARN_EVERY_MINUTES, READY_MAX_RMSE, READY_MIN_UPDATES,
+    CONF_ZONES, DOMAIN, LEARN_EVERY_MINUTES, READY_MAX_RMSE, READY_MIN_MODE_SAMPLES, READY_MIN_UPDATES,
     SAMPLE_SECONDS, SAVE_EVERY_MINUTES, STORAGE_VERSION, WINDOW_MINUTES, ZONE_PRIORS,
 )
 from .model import Inputs, ZoneModel, joint_simulate, joint_time_to
@@ -95,7 +95,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for z in self.zones:
             prior = dict(ZONE_PRIORS.get(z[CONF_NAME], {}))
             for face, w in (z.get(CONF_SOLAR_PRIOR) or {}).items():
-                prior[f"solar_{face}"] = (float(w), 1.0)
+                prior[f"solar_{face}"] = (float(w), 0.2 if face == "n" else 1.0)
             self.models[z[CONF_NAME]] = ZoneModel(prior=prior)
         self.buffers: dict[str, deque[Sample]] = {
             z[CONF_NAME]: deque(maxlen=BUFFER_MINUTES + 10) for z in self.zones
@@ -264,9 +264,16 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 },
                 "params": model.named_params(),
                 "param_std": [round(v, 4) for v in model.param_std()],
-                "ready": model.updates >= READY_MIN_UPDATES
-                and model.rmse_1h is not None and model.rmse_1h <= READY_MAX_RMSE,
             }
+            fit_ok = (model.updates >= READY_MIN_UPDATES
+                      and model.rmse_1h is not None and model.rmse_1h <= READY_MAX_RMSE)
+            zo["heat_ready"] = fit_ok and model.hp_samples + model.aux_samples >= READY_MIN_MODE_SAMPLES
+            zo["aux_ready"] = fit_ok and model.aux_samples >= READY_MIN_MODE_SAMPLES / 3
+            zo["cool_ready"] = fit_ok and model.cool_samples >= READY_MIN_MODE_SAMPLES
+            zo["drift_ready"] = fit_ok
+            # Ready = the mode the house is in right now has enough evidence.
+            season_cool = s.tout is not None and s.tout >= 66
+            zo["ready"] = zo["cool_ready"] if season_cool else zo["heat_ready"]
             if s.tin is None or s.tout is None:
                 out[name] = zo
                 continue
