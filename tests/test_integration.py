@@ -71,11 +71,11 @@ async def test_config_flow_creates_beach_entry(hass: HomeAssistant) -> None:
     assert result["step_id"] == "zone"
     z = BEACH_DEFAULTS["zones"][0]
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {
-        k: v for k, v in z.items() if k not in ("name", "solar_prior", "schedule_key", "rooms") and v})
+        k: v for k, v in z.items() if k not in ("name", "solar_prior", "schedule_key", "rooms", "power") and v})
     assert result["step_id"] == "zone"
     z = BEACH_DEFAULTS["zones"][1]
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {
-        k: v for k, v in z.items() if k not in ("name", "solar_prior", "schedule_key", "rooms") and v})
+        k: v for k, v in z.items() if k not in ("name", "solar_prior", "schedule_key", "rooms", "power") and v})
     assert result["type"] == "create_entry"
     assert result["data"]["zones"][1]["boundary_temperature"] == "sensor.basement_temperature_2"
     await hass.async_block_till_done()
@@ -175,6 +175,14 @@ async def test_flight_return_plan(hass: HomeAssistant) -> None:
     assert rh.state == "unknown"                         # deep away, no flight
     sb = hass.states.get("sensor.thermal_model_upstairs_recommended_setback")
     print("setback with nobody due", sb.state, dict(sb.attributes))
+    cs = hass.states.get("sensor.thermal_model_upstairs_solar_aware_recovery_start")
+    assert cs is not None, sorted(e for e in hass.states.async_entity_ids() if "cost" in e)
+    cands = cs.attributes.get("candidates") or []
+    print("cost plan", cs.state, {k: cs.attributes.get(k) for k in ("status", "needs_aux", "grid_kwh_saved", "aux_minutes_saved", "chosen", "baseline")}, len(cands))
+    assert cs.attributes.get("status") in ("ok", "late", "no_recovery")
+    if cs.attributes.get("status") == "ok":
+        assert cands and all(c["kwh"] >= 0 for c in cands)
+        assert hass.states.get("binary_sensor.thermal_model_upstairs_would_start_solar_aware_recovery_now") is not None
 
     lands = dt_util.now() + timedelta(hours=5)
     await hass.services.async_call("text", "set_value",

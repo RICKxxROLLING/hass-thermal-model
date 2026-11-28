@@ -39,7 +39,11 @@ from .const import (
     CONF_FLIGHT_CALENDARS, CONF_LANDING_BUFFER, CONF_PEOPLE, FR24_ADD, FR24_TRACK_WITHIN_HOURS,
     FR24_TRACKED, HUMIDITY_GUARD_RH, SCHED_AWAY_COOL, SCHED_AWAY_HEAT,
 )
-from .const import CONF_ROOMS
+from .const import (
+    CONF_CO2, CONF_EXPORT_RATE, CONF_HOUSE_LOAD, CONF_IMPORT_RATE, CONF_POWER, CONF_PV_FORECAST, CONF_ROOMS,
+    COST_EXTRA_LOOKBACK, COST_STEP_MINUTES, COST_TAIL_MINUTES, DEFAULT_IMPORT_RATE,
+)
+from .cost import BaseLoad, PowerModel, Tariff, choose_start, price_plan, pv_kw_at
 from .eta import Eta, Flight, Person, apply_tracking, flights_from_events, haversine_km, house_eta, normalise_flight
 from .forecast import Forecast, hour_of
 from .model import Inputs, Setpoint, ZoneModel, joint_simulate, joint_time_to, thermostat_path
@@ -113,17 +117,23 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Entries created before v0.2 have no forecast key; give them the Beach default.
         self.cfg.setdefault(CONF_FORECAST, BEACH_DEFAULTS[CONF_FORECAST])
         self.cfg.setdefault(CONF_OPENINGS, [])
-        for key in (CONF_PEOPLE, CONF_AIRPORT_DRIVE, CONF_FLIGHT_CALENDARS, CONF_AIRPORTS, CONF_LANDING_BUFFER):
+        for key in (CONF_PEOPLE, CONF_AIRPORT_DRIVE, CONF_FLIGHT_CALENDARS, CONF_AIRPORTS, CONF_LANDING_BUFFER,
+                    CONF_HOUSE_LOAD, CONF_PV_FORECAST, CONF_IMPORT_RATE, CONF_EXPORT_RATE, CONF_CO2):
             self.cfg.setdefault(key, BEACH_DEFAULTS[key])
         self.zones: list[dict[str, Any]] = [dict(z) for z in self.cfg[CONF_ZONES]]
         defaults = {d[CONF_NAME]: d for d in BEACH_DEFAULTS[CONF_ZONES]}
         for z in self.zones:
             z.setdefault(CONF_ROOMS, (defaults.get(z[CONF_NAME]) or {}).get(CONF_ROOMS, []))
+            z.setdefault(CONF_POWER, (defaults.get(z[CONF_NAME]) or {}).get(CONF_POWER))
         self.rooms: dict[str, list[Room]] = {
             z[CONF_NAME]: [Room.from_dict(r) for r in z[CONF_ROOMS]] for z in self.zones
         }
         self.room_offsets: dict[str, RoomOffsets] = {z[CONF_NAME]: RoomOffsets() for z in self.zones}
         self.room_last_seen: dict[str, float] = {}
+        self.power: dict[str, PowerModel] = {z[CONF_NAME]: PowerModel() for z in self.zones}
+        self.base_load = BaseLoad()
+        self.pv_hourly: list[tuple[float, float]] = []
+        self.tariff = Tariff(DEFAULT_IMPORT_RATE, DEFAULT_IMPORT_RATE)
         self.models: dict[str, ZoneModel] = {}
         for z in self.zones:
             prior = dict(ZONE_PRIORS.get(z[CONF_NAME], {}))
@@ -168,6 +178,10 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if name in self.room_offsets:
                 self.room_offsets[name].load_dict(od)
         self.room_last_seen = dict(data.get("room_last_seen") or {})
+        for name, pd in (data.get("power") or {}).items():
+            if name in self.power:
+                self.power[name].load_dict(pd)
+        self.base_load.load_dict(data.get("base_load"))
 
     def _store_data(self) -> dict[str, Any]:
         return {
@@ -178,6 +192,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "manual_flight": self.manual_flight,
             "room_offsets": {n: o.to_dict() for n, o in self.room_offsets.items()},
             "room_last_seen": self.room_last_seen,
+            "power": {n: p.to_dict() for n, p in self.power.items()},
+            "base_load": self.base_load.to_dict(),
         }
 
     async def async_save(self) -> None:
@@ -262,6 +278,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     model.record_rmse(err)
 
         new_recovery = self._observe_scorecard(samples, prev)
+        self._learn_power(samples)
 
         if time.monotonic() - self._forecast_at > FORECAST_REFRESH_MINUTES * 60 or self.forecast_raw is None:
             await self._refresh_forecast()
@@ -274,6 +291,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.data is None or self._outputs_dirty or learn_tick or new_recovery:
             self._outputs_dirty = False
             self.schedule = self._read_schedule()
+            self._read_energy()
             outputs = await self.hass.async_add_executor_job(self._compute_outputs, samples, self.schedule)
             for z in self.zones:
                 zo = outputs.get(z[CONF_NAME], {})
@@ -290,6 +308,149 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if time.monotonic() - self._last_save > SAVE_EVERY_MINUTES * 60:
             await self.async_save()
         return outputs
+
+    # ---------------- energy (Phase 4) ----------------
+
+    def _watts(self, entity_id: str | None) -> float | None:
+        st = self._state(entity_id)
+        v = _num(st.state) if st is not None else None
+        if v is None:
+            return None
+        unit = str(st.attributes.get("unit_of_measurement") or "W")
+        return v * 1000.0 if unit.lower() == "kw" else v
+
+    def _learn_power(self, samples: dict[str, Sample]) -> None:
+        hvac_w = 0.0
+        for z in self.zones:
+            s = samples.get(z[CONF_NAME])
+            w = self._watts(z.get(CONF_POWER))
+            if s is None or w is None:
+                continue
+            hvac_w += w
+            stage = stage_name(s.hp, s.aux, s.cool)
+            if stage == "aux_only":
+                stage = "heat_pump_aux"
+            if stage.startswith("heat_pump") and not s.aux_known:
+                continue
+            self.power[z[CONF_NAME]].update(stage, s.tout, w)
+        house = self._watts(self.cfg.get(CONF_HOUSE_LOAD))
+        if house is not None:
+            self.base_load.update(dt_util.now().hour, max(0.0, (house - hvac_w) / 1000.0))
+
+    def _read_energy(self) -> None:
+        """Tariff and the hourly solar forecast, read in the event loop for the planner."""
+        imp = self._value(self.cfg.get(CONF_IMPORT_RATE))
+        exp = self._value(self.cfg.get(CONF_EXPORT_RATE))
+        co2 = self._value(self.cfg.get(CONF_CO2))
+        imp = imp if imp is not None else DEFAULT_IMPORT_RATE
+        self.tariff = Tariff(imp, exp if exp is not None else imp, co2)
+        hourly: list[tuple[float, float]] = []
+        for eid in self.cfg.get(CONF_PV_FORECAST) or []:
+            st = self._state(eid)
+            for row in (st.attributes.get("detailedHourly") or []) if st is not None else []:
+                start = row.get("period_start")
+                if isinstance(start, str):
+                    start = dt_util.parse_datetime(start)
+                kw = _num(row.get("pv_estimate"))
+                if start is not None and kw is not None:
+                    hourly.append((start.timestamp(), kw))
+        self.pv_hourly = sorted(hourly)
+
+    def _plan_at(self, z: dict[str, Any], sched: dict[str, Any], start: int, aux: bool = False) -> list[Setpoint]:
+        """Hold the current setpoint, then switch to the next block's target at `start`."""
+        name = z[CONF_NAME]
+        ctl = self._state(z.get(CONF_CONTROL_CLIMATE))
+        mode = ctl.state if ctl is not None else "off"
+        zs = (sched.get("zones") or {}).get(name, {})
+        plans = [Setpoint(0, mode, low=zs.get("cur_temp") if mode == "heat" else zs.get("cur_low"),
+                          high=zs.get("cur_temp") if mode == "cool" else zs.get("cur_high"))]
+        c, band, start = zs.get("setpoint"), zs.get("band"), max(0, start)
+        if mode == "heat" and c is not None:
+            plans.append(Setpoint(start, "heat", low=c, aux=aux))
+        elif mode == "cool" and c is not None:
+            plans.append(Setpoint(start, "cool", high=c))
+        elif mode == "heat_cool" and band is not None:
+            plans.append(Setpoint(start, "heat_cool", low=band[0], high=band[1], aux=aux))
+        return plans
+
+    def _cost_plan(self, samples: dict[str, Sample], sched: dict[str, Any], fc: Forecast | None,
+                   tins: dict[str, float], have_all: bool, out: dict[str, Any]) -> None:
+        """Price candidate start times for the next block and pick the cheapest on-time one."""
+        if not sched or not have_all:
+            return
+        ml = int(sched["minutes_left"])
+        horizon = min(PATH_MINUTES, ml + COST_TAIL_MINUTES)
+        if horizon <= 0:
+            return
+        t0 = dt_util.utcnow().timestamp()
+        any_s = next(iter(samples.values()))
+        tout = [((fc.at(m)["tout"] if fc is not None else None) or any_s.tout or 60.0) for m in range(horizon)]
+        surplus = []
+        for m in range(horizon):
+            epoch = t0 + m * 60
+            hour = dt_util.as_local(dt_util.utc_from_timestamp(epoch)).hour
+            surplus.append(pv_kw_at(self.pv_hourly, epoch) - self.base_load.at(hour))
+        base_plans = {}
+        for z in self.zones:
+            nb = out[z[CONF_NAME]].get("next_block") or {}
+            base_plans[z[CONF_NAME]] = self._plan(z, sched, nb.get("lead_p90") or nb.get("lead"),
+                                                  bool(nb.get("would_start")))
+        fn = self._inputs_fn(samples, fc, {})
+        iso = lambda m: dt_util.utc_from_timestamp(t0 + m * 60).isoformat()
+
+        for z in self.zones:
+            name = z[CONF_NAME]
+            nb = out[name].get("next_block") or {}
+            res: dict[str, Any] = {"tariff": {"import": self.tariff.import_rate, "export": self.tariff.export_rate,
+                                              "co2_g_per_kwh": self.tariff.co2_g_per_kwh},
+                                   "power_learned": self.power[name].learned()}
+            out[name]["cost_plan"] = res
+            if not nb or (nb.get("needed") or 0) <= 0 or nb.get("target") is None:
+                res["status"] = "no_recovery"
+                continue
+            res["blocked_by"] = nb.get("blocked_by")
+            l90 = nb.get("lead_p90") or nb.get("lead")
+            direction, target = nb.get("direction"), nb.get("target")
+            max_lead = float(sched.get("max_lead") or 120)
+            hp_late = l90 is None or l90 > ml        # heat pump alone can't make it from now
+            latest = max(0, int(ml - l90)) if l90 is not None else 0
+            earliest = max(0, int(ml - max(l90 or 0, max_lead) - COST_EXTRA_LOOKBACK))
+            starts = sorted({latest, *range(latest, earliest - 1, -COST_STEP_MINUTES)})
+
+            def run(st: int, aux: bool) -> dict[str, Any]:
+                plans = dict(base_plans)
+                plans[name] = self._plan_at(z, sched, st, aux=aux)
+                sim = thermostat_path(self.models, tins, fn, plans, horizon, every=horizon, record_calls=True)
+                t_at = sim["temps"][name][min(ml, horizon) - 1] if ml > 0 else tins[name]
+                on_time = (t_at >= target - 0.5) if direction == "heat" else (t_at <= target + 0.5)
+                pc = price_plan(sim["calls"], {zn: (zn == name and aux) for zn in plans},
+                                self.power, tout, surplus, self.tariff)
+                return {"start_minute": st, "start_at": iso(st), "aux": aux, "on_time": bool(on_time),
+                        "temp_at_block": round(t_at, 1), "beyond_max_lead": (ml - st) > max_lead + 0.5,
+                        **pc.as_dict()}
+
+            # Heat pump only first; aux candidates only if no heat-pump start is on time.
+            cands = [run(st, False) for st in starts]
+            if direction == "heat" and not any(c["on_time"] for c in cands):
+                cands += [run(st, True) for st in starts]
+            base = next((c for c in cands if c["start_minute"] == latest and c["aux"] == hp_late), None) \
+                or next((c for c in cands if c["start_minute"] == latest), None)
+            best = choose_start(cands)
+            res.update({
+                "status": "ok" if best else "late",
+                "objective": "fewest aux minutes, then most solar surplus (least grid kWh)",
+                "needs_aux": bool(best and best["aux"]),
+                "direction": direction, "target": target,
+                "block_start": sched.get("block_end"),
+                "baseline": base, "chosen": best,
+                "start_at": best["start_at"] if best else None,
+                "would_start_now": bool(best) and best["start_minute"] <= 0 and nb.get("blocked_by") is None,
+                "aux_minutes_saved": (base["aux_minutes"] - best["aux_minutes"]) if best and base else None,
+                "solar_kwh_gained": round(best["solar_kwh"] - base["solar_kwh"], 2) if best and base else None,
+                "grid_kwh_saved": round(base["grid_kwh"] - best["grid_kwh"], 2) if best and base else None,
+                "savings": round(base["cost"] - best["cost"], 3) if best and base else None,
+                "candidates": cands,
+            })
 
     # ---------------- room priority (Phase 3.5, shadow) ----------------
 
@@ -998,6 +1159,12 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     nb["start_by"] = start_by.isoformat()
                     nb["would_start"] = blocked is None and 0 < sched["minutes_left"] <= eff
                 zo["next_block"] = nb
+
+        # ---- cost-aware start (Phase 4, shadow) ----
+        try:
+            self._cost_plan(samples, sched, fc, tins, have_all, out)
+        except Exception:  # noqa: BLE001 - never let the planner take the core outputs down
+            _LOGGER.exception("cost-aware planner failed")
 
         # ---- return home (shadow): when to start, and how deep the setback may go ----
         self._return_plan(samples, sched, fc, tins, have_all, out)

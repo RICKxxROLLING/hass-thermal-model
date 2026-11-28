@@ -32,6 +32,11 @@ CONF_AIRPORT_DRIVE = "airport_drive"          # Waze sensor: home airport → ho
 CONF_FLIGHT_CALENDARS = "flight_calendars"
 CONF_AIRPORTS = "airports"                    # codes/names that count as "home airport"
 CONF_LANDING_BUFFER = "landing_buffer"        # minutes wheels-down → driving away
+CONF_HOUSE_LOAD = "house_load"                # whole-house consumption (W or kW)
+CONF_PV_FORECAST = "pv_forecast"              # Solcast forecast sensors with detailedHourly
+CONF_IMPORT_RATE = "import_rate"              # $/kWh sensor
+CONF_EXPORT_RATE = "export_rate"              # $/kWh sensor
+CONF_CO2 = "co2_intensity"                    # gCO2/kWh sensor
 
 # Per-zone keys
 CONF_NAME = "name"
@@ -43,6 +48,7 @@ CONF_HUMIDITY = "humidity"
 CONF_BOUNDARY = "boundary_temperature"        # e.g. garage/basement next to the zone
 CONF_SOLAR_PRIOR = "solar_prior"              # e/s/w/n relative window weights
 CONF_SCHEDULE_KEY = "schedule_key"            # floor key in the hvac_* schedule helpers
+CONF_POWER = "power"                          # zone HVAC power meter (W or kW)
 CONF_ROOMS = "rooms"                          # [{name, temperature, occupancy, role, sleepers, motion_bedroom}]
 
 BEACH_DEFAULTS = {
@@ -64,6 +70,11 @@ BEACH_DEFAULTS = {
     CONF_FLIGHT_CALENDARS: ["calendar.family", "calendar.personal"],
     CONF_AIRPORTS: ["ORF", "KORF", "NORFOLK"],
     CONF_LANDING_BUFFER: 30,
+    CONF_HOUSE_LOAD: "sensor.solaredge_power_consumption",
+    CONF_PV_FORECAST: ["sensor.solcast_pv_forecast_forecast_today", "sensor.solcast_pv_forecast_forecast_tomorrow"],
+    CONF_IMPORT_RATE: "sensor.dominion_nc_electric_rate",
+    CONF_EXPORT_RATE: "sensor.dominion_nc_export_credit_rate",
+    CONF_CO2: "sensor.electricity_maps_co2_intensity",
     CONF_ZONES: [
         {
             CONF_NAME: "Upstairs",
@@ -72,6 +83,7 @@ BEACH_DEFAULTS = {
             CONF_EQUIPMENT_CLIMATE: "climate.upstairs_2",
             CONF_HISTORY_TEMPERATURE: "sensor.hvac_upstairs_indoor_temp",
             CONF_HUMIDITY: "sensor.upstairs_humidity",
+            CONF_POWER: "sensor.hvac_upstairs_power",
             CONF_BOUNDARY: None,
             # 3rd floor: heavy east glazing, vaulted 9→14 ft, roof exposure
             CONF_SOLAR_PRIOR: {"e": 1.2, "s": 0.6, "w": 0.6, "n": 0.15},
@@ -91,6 +103,7 @@ BEACH_DEFAULTS = {
             CONF_EQUIPMENT_CLIMATE: "climate.downstairs_2",
             CONF_HISTORY_TEMPERATURE: "sensor.hvac_downstairs_indoor_temp",
             CONF_HUMIDITY: "sensor.downstairs_humidity",
+            CONF_POWER: "sensor.hvac_downstairs_power",
             # 1st-floor garage / pump room side
             CONF_BOUNDARY: "sensor.basement_temperature_2",
             CONF_SOLAR_PRIOR: {"e": 0.8, "s": 0.4, "w": 0.4, "n": 0.15},
@@ -151,3 +164,9 @@ CALENDAR_REFRESH_MINUTES = 15
 CALENDAR_LOOKAHEAD_HOURS = 72
 FR24_TRACK_WITHIN_HOURS = 18
 HUMIDITY_GUARD_RH = 60.0
+
+# ---- Phase 4: cost-aware start ----
+COST_STEP_MINUTES = 10        # candidate start spacing
+COST_EXTRA_LOOKBACK = 120     # look this far before the latest on-time start (or max lead)
+COST_TAIL_MINUTES = 60        # keep pricing this long after the block starts
+DEFAULT_IMPORT_RATE = 0.13

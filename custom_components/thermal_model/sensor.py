@@ -149,6 +149,26 @@ SENSORS: tuple[ThermalSensorDescription, ...] = (
                          for k in ("setpoint_now", "setpoint_would_be", "regime", "comfort", "ecobee_average")},
     ),
     ThermalSensorDescription(
+        key="cost_aware_start", translation_key="cost_aware_start",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value=lambda z: _ts((z.get("cost_plan") or {}).get("start_at")),
+        attrs=lambda z: {k: v for k, v in (z.get("cost_plan") or {}).items() if k != "start_at"},
+    ),
+    ThermalSensorDescription(
+        key="grid_kwh_saved", translation_key="grid_kwh_saved",
+        device_class=SensorDeviceClass.ENERGY, native_unit_of_measurement="kWh",
+        suggested_display_precision=2,
+        value=lambda z: (z.get("cost_plan") or {}).get("grid_kwh_saved"),
+        attrs=lambda z: {k: (z.get("cost_plan") or {}).get(k) for k in (
+            "aux_minutes_saved", "solar_kwh_gained", "savings", "needs_aux", "status")} | {
+            "chosen_solar_kwh": ((z.get("cost_plan") or {}).get("chosen") or {}).get("solar_kwh"),
+            "chosen_grid_kwh": ((z.get("cost_plan") or {}).get("chosen") or {}).get("grid_kwh"),
+            "baseline_grid_kwh": ((z.get("cost_plan") or {}).get("baseline") or {}).get("grid_kwh"),
+            "chosen_aux_minutes": ((z.get("cost_plan") or {}).get("chosen") or {}).get("aux_minutes"),
+            "baseline_aux_minutes": ((z.get("cost_plan") or {}).get("baseline") or {}).get("aux_minutes"),
+        },
+    ),
+    ThermalSensorDescription(
         key="model_rmse", translation_key="model_rmse",
         native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
         state_class=SensorStateClass.MEASUREMENT, suggested_display_precision=2,
@@ -196,7 +216,7 @@ class ThermalSensor(CoordinatorEntity[ThermalCoordinator], SensorEntity):
     _attr_has_entity_name = True
     # Learned parameters change every 5 minutes; keep them out of the recorder.
     _unrecorded_attributes = frozenset({
-        "params", "samples", "path", "path_stage", "outdoor_path", "last", "running", "rooms",
+        "params", "samples", "path", "path_stage", "outdoor_path", "last", "running", "rooms", "candidates", "power_learned", "baseline", "chosen", "tariff",
     })
     entity_description: ThermalSensorDescription
 

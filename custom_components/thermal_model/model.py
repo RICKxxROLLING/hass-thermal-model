@@ -474,16 +474,20 @@ def thermostat_path(
     every: int = 10,
     hysteresis: float = 0.5,
     refresh: int = 10,
+    record_calls: bool = False,
 ) -> dict[str, Any]:
     """Simulate every zone under its thermostat plan with simple on/off control.
 
     Returns per-zone [minute, temperature, stage] samples every `every`
-    minutes and minutes of runtime per stage.
+    minutes and minutes of runtime per stage; with `record_calls`, also the
+    call (None/"heat"/"cool") and temperature for every minute.
     """
     temps = dict(tins)
     calling = {z: None for z in models}  # None / "heat" / "cool"
     path = {z: [[0, round(temps[z], 2), "idle"]] for z in models}
     runtime = {z: {"heat": 0, "cool": 0} for z in models}
+    calls: dict[str, list[str | None]] = {z: [] for z in models}
+    minute_temps: dict[str, list[float]] = {z: [] for z in models}
     cache: dict = {"_refresh": refresh}
     for m in range(1, minutes + 1):
         xs = _inputs_at(inputs, m - 1, cache)
@@ -518,8 +522,15 @@ def thermostat_path(
             if call:
                 runtime[z][call] += 1
             new[z] = t + model.rate(t, x) / 60.0
+            if record_calls:
+                calls[z].append(call)
+                minute_temps[z].append(new[z])
         temps = new
         if m % every == 0:
             for z in models:
                 path[z].append([m, round(temps[z], 2), calling[z] or "idle"])
-    return {"path": path, "runtime": runtime}
+    out = {"path": path, "runtime": runtime}
+    if record_calls:
+        out["calls"] = calls
+        out["temps"] = minute_temps
+    return out

@@ -68,6 +68,26 @@ sensor, a role (`comfort`, `thermostat` or `boundary`), and who sleeps there
 (ecobee average − comfort, ±3 °F, 0.3 °F deadband, 0.5 °F steps). Nothing is sent to the
 thermostats.
 
+## Solar-aware recovery start (v0.4.0, shadow)
+
+Beach has no battery and a flat Dominion rate with 1:1 export credit, so the planner
+doesn't chase dollars. For the next schedule block it simulates recovery starts every
+10 minutes, from the latest on-time start back to the max recovery lead + 2 h, and picks:
+
+1. **Fewest aux-strip minutes** — heat-pump-only starts are tried first; aux is only
+   considered when no heat-pump start can be on time.
+2. **Least grid energy** — the most HVAC energy covered by forecast solar surplus
+   (Solcast hourly PV minus the learned non-HVAC base load by hour).
+3. Near-ties (≤0.1 kWh) go to the later start.
+
+Energy comes from per-zone power models learned from `sensor.hvac_*_power`
+(per stage, in 5 °F outdoor bins; defaults until ~30 min per bin).
+
+Entities per zone: `sensor.thermal_model_<zone>_solar_aware_recovery_start` (timestamp;
+every candidate with kWh, solar kWh, grid kWh, aux minutes, $ and whether it's on time),
+`sensor.thermal_model_<zone>_grid_energy_saved_by_recovery_timing` (vs starting at the
+latest on-time moment), `binary_sensor.thermal_model_<zone>_would_start_solar_aware_recovery_now`.
+
 ## Services
 - `thermal_model.predict`: `zone`, `target`, `mode` (heat / heat_aux / cool / off), optional `other_zones_mode` and `max_minutes`. Returns minutes with p10/p90.
 - `thermal_model.backfill`: replays N days of recorder history.

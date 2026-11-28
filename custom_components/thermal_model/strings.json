@@ -109,6 +109,12 @@
       },
       "priority_shift": {
         "name": "Priority setpoint shift"
+      },
+      "cost_aware_start": {
+        "name": "Solar-aware recovery start"
+      },
+      "grid_kwh_saved": {
+        "name": "Grid energy saved by recovery timing"
       }
     },
     "binary_sensor": {
@@ -120,6 +126,9 @@
       },
       "would_start_return": {
         "name": "Would recover for return now"
+      },
+      "would_start_cost_aware": {
+        "name": "Would start solar-aware recovery now"
       }
     },
     "text": {

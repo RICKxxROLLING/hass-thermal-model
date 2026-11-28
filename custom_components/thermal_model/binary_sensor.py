@@ -23,6 +23,7 @@ async def async_setup_entry(
         [ModelReady(coord, z[CONF_NAME]) for z in coord.zones]
         + [WouldStart(coord, z[CONF_NAME]) for z in coord.zones]
         + [WouldStartReturn(coord, z[CONF_NAME]) for z in coord.zones]
+        + [WouldStartCostAware(coord, z[CONF_NAME]) for z in coord.zones]
     )
 
 
@@ -119,3 +120,29 @@ class WouldStartReturn(CoordinatorEntity[ThermalCoordinator], BinarySensorEntity
     def extra_state_attributes(self) -> dict[str, Any]:
         p = self._plan
         return {k: p.get(k) for k in ("eta", "who", "source", "start_at", "target", "lead_p90", "status")}
+
+
+class WouldStartCostAware(CoordinatorEntity[ThermalCoordinator], BinarySensorEntity):
+    """On when the cost-aware planner would start this zone's recovery now (shadow only)."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "would_start_cost_aware"
+
+    def __init__(self, coord: ThermalCoordinator, zone: str) -> None:
+        super().__init__(coord)
+        self.zone = zone
+        self._attr_unique_id = f"{coord.config_entry.entry_id}_{zone}_would_start_cost_aware".lower()
+        self._attr_device_info = zone_device(coord, zone)
+
+    @property
+    def _plan(self) -> dict[str, Any]:
+        return (self.coordinator.data or {}).get(self.zone, {}).get("cost_plan") or {}
+
+    @property
+    def is_on(self) -> bool:
+        return bool(self._plan.get("would_start_now"))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        p = self._plan
+        return {k: p.get(k) for k in ("start_at", "status", "blocked_by", "needs_aux", "aux_minutes_saved", "grid_kwh_saved")}
