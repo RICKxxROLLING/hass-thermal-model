@@ -36,6 +36,7 @@ class Room:
     name: str
     temperature: str
     occupancy: str | None = None
+    occupancy_fallback: str | None = None                 # used only while `occupancy` is unavailable
     role: str = ROLE_COMFORT
     sleepers: list[str] = field(default_factory=list)   # people whose bedroom this is
     motion_bedroom: bool = False                          # bedroom whose use is detected by motion
@@ -51,6 +52,7 @@ class Room:
     def from_dict(cls, d: dict[str, Any]) -> "Room":
         return cls(
             name=d["name"], temperature=d["temperature"], occupancy=d.get("occupancy"),
+            occupancy_fallback=d.get("occupancy_fallback"),
             role=d.get("role", ROLE_COMFORT), sleepers=list(d.get("sleepers") or []),
             motion_bedroom=bool(d.get("motion_bedroom")),
             toggle=bool(d.get("toggle")),

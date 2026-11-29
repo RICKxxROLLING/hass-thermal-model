@@ -589,8 +589,10 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             readings[zone] = {}
             for r in rooms:
                 occ = self._state(r.occupancy)
+                if (occ is None or occ.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)) and r.occupancy_fallback:
+                    occ = self._state(r.occupancy_fallback)
                 on = occ is not None and occ.state == "on"
-                if on:
+                if on and r.occupancy:
                     self.room_last_seen[r.occupancy] = now
                 readings[zone][r.name] = RoomReading(
                     temp=self._value(r.temperature), occupied=on,
