@@ -181,6 +181,10 @@ ROOM_LAYOUT = "2026-11-29"   # all sensors moved to the placement plan; Kitchen 
 # (Riley's "Aux Heat Max Outdoor Temp", set 2026-11-29). No aux leads or aux plans above it.
 CONF_AUX_MAX_OUTDOOR = "aux_max_outdoor"
 AUX_MAX_OUTDOOR = 35.0
+# The ecobee decides the lockout from its own weather-service outdoor temperature, which can
+# differ from the Tempest by several degrees (42 vs 50.9 °F on 2026-11-29). Use it for "now".
+CONF_AUX_OUTDOOR = "aux_outdoor_weather"
+AUX_OUTDOOR_WEATHER = "weather.upstairs"
 # Live room priority goes through the schedule script via these helpers (°F, -3..3).
 PRIORITY_OFFSET = "input_number.hvac_{key}_priority_offset"
 PRIORITY_MIN_WRITE_MINUTES = 10     # don't nudge the offset more often than this (except back to 0)

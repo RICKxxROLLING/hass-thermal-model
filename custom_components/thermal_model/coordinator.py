@@ -45,7 +45,8 @@ from .const import (
 from .const import (
     CONF_CO2, CONF_EXPORT_RATE, CONF_HOUSE_LOAD, CONF_IMPORT_RATE, CONF_POWER, CONF_PV_FORECAST, CONF_ROOMS,
     COST_EXTRA_LOOKBACK, COST_STEP_MINUTES, COST_TAIL_MINUTES, DEFAULT_IMPORT_RATE, ROOM_LAYOUT,
-    AUX_MAX_OUTDOOR, CONF_AUX_MAX_OUTDOOR, PRIORITY_MIN_WRITE_MINUTES, PRIORITY_OFFSET,
+    AUX_MAX_OUTDOOR, AUX_OUTDOOR_WEATHER, CONF_AUX_MAX_OUTDOOR, CONF_AUX_OUTDOOR,
+    PRIORITY_MIN_WRITE_MINUTES, PRIORITY_OFFSET,
 )
 from .cost import BaseLoad, PowerModel, Tariff, choose_start, price_plan, pv_kw_at
 from .control import (
@@ -343,10 +344,20 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _aux_available(self, samples: dict[str, Sample], fc: Forecast | None, minutes: int = 120) -> bool:
         """Aux strips can only run at or below the ecobee's aux max outdoor temperature."""
         limit = float(self.cfg.get(CONF_AUX_MAX_OUTDOOR, AUX_MAX_OUTDOOR))
-        temps = [s.tout for s in samples.values() if s.tout is not None]
+        st = self._state(self.cfg.get(CONF_AUX_OUTDOOR, AUX_OUTDOOR_WEATHER))
+        ecobee_now = _num(st.attributes.get("temperature")) if st is not None else None
+        local_now = next((s.tout for s in samples.values() if s.tout is not None), None)
+        base = ecobee_now if ecobee_now is not None else local_now
+        if base is None:
+            return False
+        temps = [base]
         if fc is not None:
-            temps += [t for m in range(0, minutes + 1, 30) if (t := fc.at(m).get("tout")) is not None]
-        return bool(temps) and min(temps) <= limit
+            f0 = fc.at(0).get("tout")
+            if f0 is not None:
+                # the ecobee's own reading, moved by how much the forecast says it will change
+                temps += [base + (t - f0) for m in range(30, minutes + 1, 30)
+                          if (t := fc.at(m).get("tout")) is not None]
+        return min(temps) <= limit
 
     # ---------------- energy (Phase 4) ----------------
 
