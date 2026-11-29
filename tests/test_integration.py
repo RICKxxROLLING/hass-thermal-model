@@ -191,6 +191,7 @@ async def test_flight_return_plan(hass: HomeAssistant) -> None:
     assert ic.state == "off" and "fallback" in ic.attributes["reason"]
     assert hass.states.get("input_boolean.hvac_upstairs_recovering") is None
     assert hass.states.get("input_boolean.hvac_upstairs_away").state == "off"
+    assert ic.attributes.get("priority_offset") in ("helper missing", 0.0)
     await hass.services.async_call("switch", "turn_off",
                                    {"entity_id": "switch.thermal_model_house_model_controls_heating"}, blocking=True)
     cs = hass.states.get("sensor.thermal_model_upstairs_solar_aware_recovery_start")

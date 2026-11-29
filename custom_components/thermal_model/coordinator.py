@@ -45,6 +45,7 @@ from .const import (
 from .const import (
     CONF_CO2, CONF_EXPORT_RATE, CONF_HOUSE_LOAD, CONF_IMPORT_RATE, CONF_POWER, CONF_PV_FORECAST, CONF_ROOMS,
     COST_EXTRA_LOOKBACK, COST_STEP_MINUTES, COST_TAIL_MINUTES, DEFAULT_IMPORT_RATE, ROOM_LAYOUT,
+    AUX_MAX_OUTDOOR, CONF_AUX_MAX_OUTDOOR, PRIORITY_MIN_WRITE_MINUTES, PRIORITY_OFFSET,
 )
 from .cost import BaseLoad, PowerModel, Tariff, choose_start, price_plan, pv_kw_at
 from .control import (
@@ -146,6 +147,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.control_log: list[dict[str, Any]] = []
         self._run_start: dict[str, tuple[float, float | None]] = {}
         self.room_toggles: dict[str, bool] = {}       # room name → marked in use (bedroom switches)
+        self._offset_written: dict[str, float] = {}
         self.models: dict[str, ZoneModel] = {}
         for z in self.zones:
             prior = dict(ZONE_PRIORS.get(z[CONF_NAME], {}))
@@ -336,6 +338,16 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.async_save()
         return outputs
 
+    # ---------------- aux lockout ----------------
+
+    def _aux_available(self, samples: dict[str, Sample], fc: Forecast | None, minutes: int = 120) -> bool:
+        """Aux strips can only run at or below the ecobee's aux max outdoor temperature."""
+        limit = float(self.cfg.get(CONF_AUX_MAX_OUTDOOR, AUX_MAX_OUTDOOR))
+        temps = [s.tout for s in samples.values() if s.tout is not None]
+        if fc is not None:
+            temps += [t for m in range(0, minutes + 1, 30) if (t := fc.at(m).get("tout")) is not None]
+        return bool(temps) and min(temps) <= limit
+
     # ---------------- energy (Phase 4) ----------------
 
     def _watts(self, entity_id: str | None) -> float | None:
@@ -456,15 +468,23 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         "temp_at_block": round(t_at, 1), "beyond_max_lead": (ml - st) > max_lead + 0.5,
                         **pc.as_dict()}
 
-            # Heat pump only first; aux candidates only if no heat-pump start is on time.
+            # Heat pump only first; aux candidates only if no heat-pump start is on time and
+            # it's cold enough outside for the ecobee to allow the strips at all.
+            aux_ok = direction == "heat" and self._aux_available(samples, fc, horizon)
             cands = [run(st, False) for st in starts]
-            if direction == "heat" and not any(c["on_time"] for c in cands):
+            if aux_ok and not any(c["on_time"] for c in cands):
                 cands += [run(st, True) for st in starts]
+            res["aux_allowed"] = aux_ok
             base = next((c for c in cands if c["start_minute"] == latest and c["aux"] == hp_late), None) \
                 or next((c for c in cands if c["start_minute"] == latest), None)
             best = choose_start(cands)
+            late = best is None
+            if late and cands:
+                # Can't be on time: start as early as possible (closest to target at block start).
+                key = (lambda c: c["temp_at_block"]) if direction == "heat" else (lambda c: -c["temp_at_block"])
+                best = max(cands, key=key)
             res.update({
-                "status": "ok" if best else "late",
+                "status": "late" if late else "ok",
                 "objective": "fewest aux minutes, then most solar surplus (least grid kWh)",
                 "needs_aux": bool(best and best["aux"]),
                 "direction": direction, "target": target,
@@ -574,10 +594,46 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     control["last_action"] = "rearm_away"
                 elif away and name in self.released_away:
                     self.released_away.pop(name, None)     # something else put away back on
+                await self._apply_priority_offset(z, zi, ok, zo, control)
             except HomeAssistantError as err:
                 _LOGGER.warning("thermal_model control action failed for %s: %s", name, err)
                 control["error"] = str(err)
             outputs[name] = {**zo, "control": control}
+
+    async def _apply_priority_offset(self, z: dict[str, Any], zi: ZoneControlInput, ok: bool,
+                                     zo: dict[str, Any], control: dict[str, Any]) -> None:
+        """Live room priority: nudge the schedule's setpoint by the priority shift.
+
+        Goes through `input_number.hvac_<floor>_priority_offset`, which the schedule
+        script adds to the comfort setpoint (and, if positive, to the away heat
+        limit, for the freeze guard). The script ignores the offset whenever this
+        floor's Model in control sensor isn't on, so a dropout falls back cleanly.
+        """
+        key = self._schedule_key(z)
+        eid = PRIORITY_OFFSET.format(key=key)
+        st = self._state(eid)
+        if st is None:
+            control["priority_offset"] = "helper missing"
+            return
+        current = _num(st.state) or 0.0
+        mode = zi.thermostat_mode
+        mode_live = ((mode == "heat" and zi.live_heat) or (mode == "cool" and zi.live_cool)
+                     or (mode == "heat_cool" and zi.live_heat and zi.live_cool))
+        want = 0.0
+        if ok and mode_live and not zi.manual and not zi.hold:
+            want = float((zo.get("priority") or {}).get("shift") or 0.0)
+            if zi.away:
+                want = max(0.0, want)          # away: only ever raise heat (freeze guard), never deepen
+        control["priority_offset"] = want
+        if abs(want - current) < 0.25:
+            return
+        last = self._offset_written.get(eid, 0.0)
+        if want != 0.0 and time.monotonic() - last < PRIORITY_MIN_WRITE_MINUTES * 60:
+            return
+        await self.hass.services.async_call("input_number", "set_value", {"entity_id": eid, "value": want})
+        self._offset_written[eid] = time.monotonic()
+        self._log("priority_offset", z[CONF_NAME], f"{current:+.1f}° → {want:+.1f}° "
+                  f"({(zo.get('priority') or {}).get('regime')})")
 
     # ---------------- room priority (Phase 3.5, shadow) ----------------
 
@@ -1245,7 +1301,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     zo["time_to_target"] = res["minutes"]
                     zo["time_to_target_p10"] = res["p10"]
                     zo["time_to_target_p90"] = res["p90"]
-                    if mode == "heat":
+                    if mode == "heat" and self._aux_available(samples, fc):
                         stages_aux = dict(stages)
                         stages_aux[name] = self._stage("heat", aux=True)
                         _, hit = joint_simulate(self.models, tins, self._inputs_fn(samples, fc, stages_aux),
@@ -1284,7 +1340,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     res = joint_time_to(self.models, tins, fn, name, tgt, 480, draws=20)
                     lead_c, lead_90 = res["minutes"], res["p90"] or res["minutes"]
                     nb.update(lead=lead_c, lead_p10=res["p10"], lead_p90=res["p90"])
-                    if d == "heat":
+                    if d == "heat" and self._aux_available(samples, fc):
                         st_aux = dict(stages)
                         st_aux[name] = self._stage("heat", aux=True)
                         _, hit = joint_simulate(self.models, tins, self._inputs_fn(samples, fc, st_aux),

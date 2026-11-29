@@ -176,3 +176,11 @@ DEFAULT_IMPORT_RATE = 0.13
 # Bump when room sensors are physically moved: learned room offsets and last-seen
 # times are cleared once on the next start, and the move is logged.
 ROOM_LAYOUT = "2026-11-29"   # all sensors moved to the placement plan; Kitchen → Living Room
+
+# Aux strips are locked out by the ecobee above this outdoor temperature
+# (Riley's "Aux Heat Max Outdoor Temp", set 2026-11-29). No aux leads or aux plans above it.
+CONF_AUX_MAX_OUTDOOR = "aux_max_outdoor"
+AUX_MAX_OUTDOOR = 35.0
+# Live room priority goes through the schedule script via these helpers (°F, -3..3).
+PRIORITY_OFFSET = "input_number.hvac_{key}_priority_offset"
+PRIORITY_MIN_WRITE_MINUTES = 10     # don't nudge the offset more often than this (except back to 0)

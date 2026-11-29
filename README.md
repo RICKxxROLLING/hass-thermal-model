@@ -75,7 +75,9 @@ doesn't chase dollars. For the next schedule block it simulates recovery starts 
 10 minutes, from the latest on-time start back to the max recovery lead + 2 h, and picks:
 
 1. **Fewest aux-strip minutes** — heat-pump-only starts are tried first; aux is only
-   considered when no heat-pump start can be on time.
+   considered when no heat-pump start can be on time *and* the outdoor forecast is at or below the
+   ecobee's aux lockout (35 °F, `aux_max_outdoor`). Above it, "with aux" leads aren't computed. If
+   nothing can be on time, the earliest start is chosen and the plan is marked late.
 2. **Least grid energy** — the most HVAC energy covered by forecast solar surplus
    (Solcast hourly PV minus the learned non-HVAC base load by hour).
 3. Near-ties (≤0.1 kWh) go to the later start.
@@ -100,6 +102,12 @@ schedule helpers:
   Smart Recovery's start branch stands down while `binary_sensor.thermal_model_<zone>_model_in_control` is on.
 - **Return home:** turns a floor's away flag off ahead of the earliest ETA, and back on if
   nobody is home 90 min after it.
+
+- **Room priority (v0.6.0):** writes the priority shift to `input_number.hvac_<floor>_priority_offset`
+  (±3 °F); the schedule script adds it to the comfort setpoint, and when away adds only a positive
+  offset to the away heat limit (Basement freeze guard). Applied per thermostat mode: heat with heating
+  live, cool with cooling live, heat_cool with both. The script ignores the offset unless that floor's
+  Model in control sensor is on.
 
 A floor drops back to Smart Recovery automatically when the model's 1-hour error goes above
 1.5 °F, its indoor temperature is missing, the model isn't fitted, or the integration is down.
