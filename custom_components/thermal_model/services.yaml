@@ -45,3 +45,9 @@ reset_zone:
       required: true
       selector:
         text:
+reset_room_offsets:
+  fields:
+    rooms:
+      selector:
+        text:
+          multiple: true

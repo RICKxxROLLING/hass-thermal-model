@@ -210,6 +210,16 @@
           "description": "Zone name."
         }
       }
+    },
+    "reset_room_offsets": {
+      "name": "Reset room offsets",
+      "description": "Forget how much warmer or cooler each room runs than its floor, after moving sensors. Leave rooms empty to reset all.",
+      "fields": {
+        "rooms": {
+          "name": "Rooms",
+          "description": "Room names, e.g. Living Room. Empty resets every room."
+        }
+      }
     }
   }
 }

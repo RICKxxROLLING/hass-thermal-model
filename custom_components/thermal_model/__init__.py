@@ -32,6 +32,7 @@ BACKFILL_SCHEMA = vol.Schema({
     vol.Optional("days", default=BACKFILL_DAYS): vol.All(vol.Coerce(int), vol.Range(min=1, max=30)),
 })
 RESET_SCHEMA = vol.Schema({vol.Required("zone"): cv.string})
+ROOMS_SCHEMA = vol.Schema({vol.Optional("rooms"): vol.All(cv.ensure_list, [cv.string])})
 
 
 def _coordinator(hass: HomeAssistant) -> ThermalCoordinator:
@@ -72,6 +73,17 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     hass.services.async_register(DOMAIN, "backfill", backfill, BACKFILL_SCHEMA,
                                  supports_response=SupportsResponse.OPTIONAL)
     hass.services.async_register(DOMAIN, "reset_zone", reset, RESET_SCHEMA)
+
+    async def reset_rooms(call: ServiceCall) -> ServiceResponse:
+        coord = _coordinator(hass)
+        rooms = call.data.get("rooms")
+        done = coord.reset_room_offsets(rooms, f"room sensors moved: {', '.join(rooms) if rooms else 'all'}")
+        await coord.async_save()
+        await coord.async_request_refresh()
+        return {"reset": done}
+
+    hass.services.async_register(DOMAIN, "reset_room_offsets", reset_rooms, ROOMS_SCHEMA,
+                                 supports_response=SupportsResponse.OPTIONAL)
     return True
 
 

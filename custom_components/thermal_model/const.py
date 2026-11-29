@@ -90,7 +90,7 @@ BEACH_DEFAULTS = {
             CONF_ROOMS: [
                 {"name": "Thermostat (landing)", "temperature": "sensor.upstairs_temperature",
                  "occupancy": "binary_sensor.upstairs_occupancy", "role": "thermostat"},
-                {"name": "Kitchen", "temperature": "sensor.kitchen_temperature_2",
+                {"name": "Living Room", "temperature": "sensor.kitchen_temperature_2",
                  "occupancy": "binary_sensor.kitchen_occupancy_2"},
                 {"name": "Primary Bedroom", "temperature": "sensor.primary_bedroom_temperature",
                  "occupancy": "binary_sensor.primary_bedroom_occupancy", "sleepers": ["Heather", "Steve"]},
@@ -171,3 +171,7 @@ COST_STEP_MINUTES = 10        # candidate start spacing
 COST_EXTRA_LOOKBACK = 120     # look this far before the latest on-time start (or max lead)
 COST_TAIL_MINUTES = 60        # keep pricing this long after the block starts
 DEFAULT_IMPORT_RATE = 0.13
+
+# Bump when room sensors are physically moved: learned room offsets and last-seen
+# times are cleared once on the next start, and the move is logged.
+ROOM_LAYOUT = "2026-11-29"   # all sensors moved to the placement plan; Kitchen → Living Room

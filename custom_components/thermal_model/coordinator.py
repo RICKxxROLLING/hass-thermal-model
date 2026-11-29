@@ -44,7 +44,7 @@ from .const import (
 )
 from .const import (
     CONF_CO2, CONF_EXPORT_RATE, CONF_HOUSE_LOAD, CONF_IMPORT_RATE, CONF_POWER, CONF_PV_FORECAST, CONF_ROOMS,
-    COST_EXTRA_LOOKBACK, COST_STEP_MINUTES, COST_TAIL_MINUTES, DEFAULT_IMPORT_RATE,
+    COST_EXTRA_LOOKBACK, COST_STEP_MINUTES, COST_TAIL_MINUTES, DEFAULT_IMPORT_RATE, ROOM_LAYOUT,
 )
 from .cost import BaseLoad, PowerModel, Tariff, choose_start, price_plan, pv_kw_at
 from .control import (
@@ -198,6 +198,10 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.released_away = dict(data.get("released_away") or {})
         self.control_log = list(data.get("control_log") or [])[-20:]
         self.room_toggles = {k: bool(v) for k, v in (data.get("room_toggles") or {}).items()}
+        self.room_layout = data.get("room_layout")
+        if self.room_layout != ROOM_LAYOUT:
+            self.reset_room_offsets(None, f"sensor layout {ROOM_LAYOUT}: rooms moved, offsets relearning")
+            self.room_layout = ROOM_LAYOUT
 
     def _store_data(self) -> dict[str, Any]:
         return {
@@ -214,6 +218,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "released_away": self.released_away,
             "control_log": self.control_log[-20:],
             "room_toggles": self.room_toggles,
+            "room_layout": getattr(self, "room_layout", ROOM_LAYOUT),
         }
 
     async def async_save(self) -> None:
@@ -475,6 +480,21 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             })
 
     # ---------------- live control (Phase 5) ----------------
+
+    def reset_room_offsets(self, rooms: list[str] | None, why: str) -> list[str]:
+        """Forget learned room offsets (and last-seen times) after sensors move."""
+        done = []
+        for zone, offs in self.room_offsets.items():
+            names = {r.name for r in self.rooms[zone]}
+            for name in list(offs.mean):
+                if rooms is None or name in rooms or name not in names:
+                    offs.mean.pop(name, None)
+                    offs.n.pop(name, None)
+                    done.append(name)
+        if rooms is None:
+            self.room_last_seen = {}
+        self._log("reset_room_offsets", None, why)
+        return done
 
     async def async_set_room_toggle(self, room: str, on: bool) -> None:
         self.room_toggles[room] = on
