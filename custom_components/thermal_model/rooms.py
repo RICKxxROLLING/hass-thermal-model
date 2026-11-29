@@ -21,6 +21,7 @@ ROLE_BOUNDARY = "boundary"      # unconditioned neighbour (workshop): reported, 
 W_PRIORITY = 3.0     # a bedroom being slept in, or a room someone is in
 W_NORMAL = 1.0       # an ordinary comfort room
 W_BACKGROUND = 0.25  # an empty room: kept slightly in the mix so it can't drift unchecked
+W_FREEZE = 6.0       # a room below its freeze guard outranks everything
 
 OCCUPIED_RECENT_MIN = 30          # day: occupancy seen this recently counts as "in use"
 MOTION_BEDROOM_NIGHT_HOURS = 12   # night: a motion-based bedroom seen within this counts as slept in
@@ -38,6 +39,8 @@ class Room:
     role: str = ROLE_COMFORT
     sleepers: list[str] = field(default_factory=list)   # people whose bedroom this is
     motion_bedroom: bool = False                          # bedroom whose use is detected by motion
+    weight_scale: float = 1.0                             # multiplies the room's weight (e.g. 0.1 for a utility space)
+    freeze_below: float | None = None                     # below this °F the room jumps to top priority
 
     @property
     def bedroom(self) -> bool:
@@ -49,6 +52,8 @@ class Room:
             name=d["name"], temperature=d["temperature"], occupancy=d.get("occupancy"),
             role=d.get("role", ROLE_COMFORT), sleepers=list(d.get("sleepers") or []),
             motion_bedroom=bool(d.get("motion_bedroom")),
+            weight_scale=float(d.get("weight_scale", 1.0)),
+            freeze_below=d.get("freeze_below"),
         )
 
 
@@ -110,6 +115,13 @@ def room_weights(
         for n in weights:
             weights[n] = W_NORMAL
             reasons[n] += " (fallback: equal)"
+    for r in usable:
+        if r.freeze_below is not None and readings[r.name].temp < r.freeze_below:
+            weights[r.name] = W_FREEZE
+            reasons[r.name] = f"freeze guard: below {r.freeze_below:g}°"
+        elif r.weight_scale != 1.0:
+            weights[r.name] *= r.weight_scale
+            reasons[r.name] += f" (×{r.weight_scale:g})"
     return weights, reasons, regime
 
 

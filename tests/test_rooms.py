@@ -73,3 +73,15 @@ def test_room_offsets_learn_per_mode():
     o2 = RoomOffsets()
     o2.load_dict(o.to_dict())
     assert o2.get("Riley", "heat") == o.get("Riley", "heat")
+
+
+def test_low_weight_room_and_freeze_guard():
+    rooms = [Room("Office", "s.o", "b.o"), Room("Riley", "s.r", "b.r", sleepers=["Riley"]),
+             Room("Basement", "s.b", "b.b", weight_scale=0.1, freeze_below=45)]
+    r = {"Office": RoomReading(62.0), "Riley": RoomReading(63.0), "Basement": RoomReading(58.0)}
+    w, why, _ = room_weights(rooms, r, NOW, "day", set(), False)       # away: plain average, basement ×0.1
+    share = w["Basement"] / sum(w.values())
+    assert 0.03 < share < 0.06 and "×0.1" in why["Basement"]
+    r["Basement"] = RoomReading(41.0)
+    w, why, _ = room_weights(rooms, r, NOW, "day", set(), False)
+    assert w["Basement"] / sum(w.values()) > 0.7 and "freeze guard" in why["Basement"]
