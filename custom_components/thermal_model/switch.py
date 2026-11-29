@@ -10,14 +10,15 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .coordinator import ThermalCoordinator
-from .sensor import house_device
+from .sensor import house_device, zone_device
 
 
 async def async_setup_entry(
     hass: HomeAssistant, entry, async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     coord: ThermalCoordinator = entry.runtime_data
-    async_add_entities([LiveControl(coord, "heat"), LiveControl(coord, "cool")])
+    toggles = [RoomInUse(coord, zone, r.name) for zone, rooms in coord.rooms.items() for r in rooms if r.toggle]
+    async_add_entities([LiveControl(coord, "heat"), LiveControl(coord, "cool"), *toggles])
 
 
 class LiveControl(CoordinatorEntity[ThermalCoordinator], SwitchEntity):
@@ -48,3 +49,27 @@ class LiveControl(CoordinatorEntity[ThermalCoordinator], SwitchEntity):
         r = ((self.coordinator.data or {}).get("_control") or {}).get(self.mode) or {}
         return {"ready": r.get("ready"), "recoveries": r.get("recoveries"),
                 "median_error": r.get("median_error"), "p90_error": r.get("p90_error")}
+
+
+class RoomInUse(CoordinatorEntity[ThermalCoordinator], SwitchEntity):
+    """Marks a bedroom as slept in: it gets top priority during the sleep block."""
+
+    _attr_has_entity_name = True
+    _attr_icon = "mdi:bed"
+
+    def __init__(self, coord: ThermalCoordinator, zone: str, room: str) -> None:
+        super().__init__(coord)
+        self.room = room
+        self._attr_name = f"{room} in use"
+        self._attr_unique_id = f"{coord.config_entry.entry_id}_{room}_in_use".lower().replace(" ", "_")
+        self._attr_device_info = zone_device(coord, zone)
+
+    @property
+    def is_on(self) -> bool:
+        return bool(self.coordinator.room_toggles.get(self.room))
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.coordinator.async_set_room_toggle(self.room, True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.coordinator.async_set_room_toggle(self.room, False)

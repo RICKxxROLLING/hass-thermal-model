@@ -111,7 +111,7 @@ BEACH_DEFAULTS = {
                 {"name": "Thermostat (hall)", "temperature": "sensor.downstairs_temperature",
                  "occupancy": "binary_sensor.downstairs_occupancy", "role": "thermostat"},
                 {"name": "Alex Bedroom", "temperature": "sensor.h8n2_temperature",
-                 "occupancy": "binary_sensor.h8n2_occupancy", "motion_bedroom": True},
+                 "occupancy": "binary_sensor.h8n2_occupancy", "toggle": True},
                 {"name": "Office", "temperature": "sensor.office_temperature",
                  "occupancy": "binary_sensor.office_occupancy"},
                 {"name": "Riley Bedroom", "temperature": "sensor.riley_bedroom_temperature",

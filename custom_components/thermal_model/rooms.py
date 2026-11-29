@@ -39,12 +39,13 @@ class Room:
     role: str = ROLE_COMFORT
     sleepers: list[str] = field(default_factory=list)   # people whose bedroom this is
     motion_bedroom: bool = False                          # bedroom whose use is detected by motion
+    toggle: bool = False                                  # bedroom marked in use by a dashboard switch
     weight_scale: float = 1.0                             # multiplies the room's weight (e.g. 0.1 for a utility space)
     freeze_below: float | None = None                     # below this °F the room jumps to top priority
 
     @property
     def bedroom(self) -> bool:
-        return bool(self.sleepers) or self.motion_bedroom
+        return bool(self.sleepers) or self.motion_bedroom or self.toggle
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Room":
@@ -52,6 +53,7 @@ class Room:
             name=d["name"], temperature=d["temperature"], occupancy=d.get("occupancy"),
             role=d.get("role", ROLE_COMFORT), sleepers=list(d.get("sleepers") or []),
             motion_bedroom=bool(d.get("motion_bedroom")),
+            toggle=bool(d.get("toggle")),
             weight_scale=float(d.get("weight_scale", 1.0)),
             freeze_below=d.get("freeze_below"),
         )
@@ -67,6 +69,7 @@ class RoomReading:
 def room_weights(
     rooms: list[Room], readings: dict[str, RoomReading], now: float,
     block: str | None, home: set[str], anyone_home: bool,
+    toggled: set[str] | None = None,
 ) -> tuple[dict[str, float], dict[str, str], str]:
     """Weight and reason for each comfort room, and the overall regime.
 
@@ -77,6 +80,7 @@ def room_weights(
     """
     weights: dict[str, float] = {}
     reasons: dict[str, str] = {}
+    toggled = toggled or set()
     usable = [r for r in rooms if r.role == ROLE_COMFORT
               and readings.get(r.name) is not None and readings[r.name].temp is not None]
 
@@ -95,6 +99,8 @@ def room_weights(
         elif regime == "sleep":
             if r.sleepers and home.intersection(r.sleepers):
                 w, why = W_PRIORITY, f"{', '.join(sorted(home.intersection(r.sleepers)))} home, asleep"
+            elif r.toggle and r.name in toggled:
+                w, why = W_PRIORITY, "marked in use"
             elif r.motion_bedroom and (rd.occupied or (
                     seen_min is not None and seen_min <= MOTION_BEDROOM_NIGHT_HOURS * 60)):
                 w, why = W_PRIORITY, "motion tonight"

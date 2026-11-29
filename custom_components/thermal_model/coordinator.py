@@ -145,6 +145,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.released_away: dict[str, float] = {}     # zone → ETA epoch the model lifted away for
         self.control_log: list[dict[str, Any]] = []
         self._run_start: dict[str, tuple[float, float | None]] = {}
+        self.room_toggles: dict[str, bool] = {}       # room name → marked in use (bedroom switches)
         self.models: dict[str, ZoneModel] = {}
         for z in self.zones:
             prior = dict(ZONE_PRIORS.get(z[CONF_NAME], {}))
@@ -196,6 +197,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.live.update({k: bool(v) for k, v in (data.get("live") or {}).items() if k in self.live})
         self.released_away = dict(data.get("released_away") or {})
         self.control_log = list(data.get("control_log") or [])[-20:]
+        self.room_toggles = {k: bool(v) for k, v in (data.get("room_toggles") or {}).items()}
 
     def _store_data(self) -> dict[str, Any]:
         return {
@@ -211,6 +213,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "live": self.live,
             "released_away": self.released_away,
             "control_log": self.control_log[-20:],
+            "room_toggles": self.room_toggles,
         }
 
     async def async_save(self) -> None:
@@ -473,6 +476,11 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     # ---------------- live control (Phase 5) ----------------
 
+    async def async_set_room_toggle(self, room: str, on: bool) -> None:
+        self.room_toggles[room] = on
+        await self.async_save()
+        await self.async_request_refresh()
+
     async def async_set_live(self, mode: str, on: bool) -> None:
         self.live[mode] = on
         self._log("live" if on else "shadow", None, f"{mode}ing switched {'live' if on else 'to shadow'}")
@@ -587,7 +595,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 offs.update(r.name, mode, readings[zone][r.name].temp, zone_t)
 
             weights, reasons, regime = room_weights(
-                self.rooms[zone], readings[zone], now, block, home, anyone_home)
+                self.rooms[zone], readings[zone], now, block, home, anyone_home,
+                toggled={n for n, on in self.room_toggles.items() if on})
             comfort = comfort_temperature(weights, readings[zone])
             shift = setpoint_shift(zone_t, comfort)
             total = sum(weights.values()) or 1.0

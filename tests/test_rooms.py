@@ -9,6 +9,7 @@ NOW = 1_000_000.0
 ROOMS = [
     Room("Thermostat", "s.t", "b.t", role="thermostat"),
     Room("Alex", "s.a", "b.a", motion_bedroom=True),
+    Room("Guest", "s.g", "b.g", toggle=True),
     Room("Office", "s.o", "b.o"),
     Room("Riley", "s.r", "b.r", sleepers=["Riley"]),
     Room("Basement", "s.b", "b.b", role="boundary"),
@@ -16,7 +17,7 @@ ROOMS = [
 
 
 def readings(**kw):
-    base = {"Thermostat": 60.0, "Alex": 61.0, "Office": 62.0, "Riley": 64.0, "Basement": 55.0}
+    base = {"Thermostat": 60.0, "Alex": 61.0, "Guest": 61.5, "Office": 62.0, "Riley": 64.0, "Basement": 55.0}
     return {n: RoomReading(temp=t, **kw.get(n, {})) for n, t in base.items()}
 
 
@@ -85,3 +86,10 @@ def test_low_weight_room_and_freeze_guard():
     r["Basement"] = RoomReading(41.0)
     w, why, _ = room_weights(rooms, r, NOW, "day", set(), False)
     assert w["Basement"] / sum(w.values()) > 0.7 and "freeze guard" in why["Basement"]
+
+
+def test_toggle_bedroom_only_counts_when_switched_on():
+    w, why, _ = room_weights(ROOMS, readings(), NOW, "sleep", {"Riley"}, True)
+    assert w["Guest"] == W_BACKGROUND
+    w, why, _ = room_weights(ROOMS, readings(), NOW, "sleep", {"Riley"}, True, toggled={"Guest"})
+    assert w["Guest"] == W_PRIORITY and why["Guest"] == "marked in use"
