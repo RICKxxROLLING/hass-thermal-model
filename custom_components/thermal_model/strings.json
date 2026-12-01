@@ -21,7 +21,8 @@
           "outdoor_temperature_backup": "Backup outdoor temperature (used when the primary is out)",
           "outdoor_humidity_backup": "Backup outdoor humidity",
           "wind_speed_backup": "Backup wind speed",
-          "irradiance_backup": "Backup solar irradiance (W/m²)"
+          "irradiance_backup": "Backup solar irradiance (W/m²)",
+          "doors_closed": "Interior doors closed (on = closed; empty = always open)"
         }
       },
       "zone": {
@@ -55,7 +56,8 @@
           "outdoor_temperature_backup": "Backup outdoor temperature (used when the primary is out)",
           "outdoor_humidity_backup": "Backup outdoor humidity",
           "wind_speed_backup": "Backup wind speed",
-          "irradiance_backup": "Backup solar irradiance (W/m²)"
+          "irradiance_backup": "Backup solar irradiance (W/m²)",
+          "doors_closed": "Interior doors closed (on = closed; empty = always open)"
         }
       },
       "zone": {

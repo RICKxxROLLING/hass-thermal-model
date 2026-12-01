@@ -216,5 +216,33 @@ async def test_figtree_shadow_cooling_only(hass: HomeAssistant, freezer) -> None
     assert coord.models["Cottage Kitchen"].extras == ("coupling_closed", "appliance")
     assert coord.models["Cottage Bedroom"].extras == ("coupling_closed",)
     assert coord.window_minutes == 40
-    assert coord._door_flip() is not None                      # doors close at 21:00
+    # Empty cottage: doors count as open, and a helper (not a schedule) has no next change.
+    assert coord.cfg["doors_closed"] == "binary_sensor.cottage_doors_closed"
+    assert coord._door_flip() is None
+    hass.states.async_set("binary_sensor.cottage_doors_closed", "on")
+    assert coord._door(hass.states.get("binary_sensor.cottage_doors_closed")) == 0.0
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_options_flow_changes_doors_entity(hass: HomeAssistant) -> None:
+    set_figtree_states(hass)
+    entry = MockConfigEntry(domain=DOMAIN, data={**FIGTREE_COTTAGE_DEFAULTS, "doors_closed": "schedule.bedroom_night_hours"},
+                            unique_id=DOMAIN)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["step_id"] == "init"
+    result = await hass.config_entries.options.async_configure(result["flow_id"], {
+        "outdoor_temperature": "sensor.weather_station_temperature",
+        "outdoor_temperature_backup": "sensor.outdoor_temperature_failover",
+        "doors_closed": "binary_sensor.cottage_doors_closed",
+    })
+    for z in FIGTREE_COTTAGE_DEFAULTS["zones"]:
+        result = await hass.config_entries.options.async_configure(result["flow_id"], {
+            "control_climate": z["control_climate"], "humidity": z["humidity"]})
+    assert result["type"] == "create_entry"
+    await hass.async_block_till_done()
+    assert entry.options["doors_closed"] == "binary_sensor.cottage_doors_closed"
+    assert entry.options["zones"][0]["stage_source"] == "commanded"      # everything else kept
     assert await hass.config_entries.async_unload(entry.entry_id)

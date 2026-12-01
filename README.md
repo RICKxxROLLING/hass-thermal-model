@@ -122,7 +122,7 @@ The same integration now runs on a second property. Setup asks for a **property 
 What v0.7 adds, all off unless a profile or option turns it on:
 - **Cooling only** (`cooling_only`): no heat-pump or aux terms, no aux planning, no heating switch or ready sensor.
 - **Commanded (IR) units** (`stage_source: commanded`, per zone): for mini-splits behind a Cielo-style IR bridge, which report only mode and setpoint. In cool mode ≥1 °F above setpoint counts as full effort; at the setpoint the inverter is throttling to an unknown level, so those minutes are left out of learning. Recoveries are timed from the command.
-- **Interior doors** (`doors_closed`): an entity that is on while doors are closed (Figtree: the night schedule). Zone coupling is learned separately for open and closed, and predictions switch at the schedule's next change.
+- **Interior doors** (`doors_closed`, changeable in the options from v0.7.1): an entity that is on while doors are closed. Figtree uses `binary_sensor.cottage_doors_closed`, on only during night hours while Riley or guests are there (an empty cottage is left with doors open). Zone coupling is learned separately for open and closed; when the entity is a schedule, predictions switch at its next change.
 - **Switchable appliance gain** (`appliances_off`, per zone): e.g. a fridge that's unplugged while the cottage is empty.
 - **Longer learning windows** (`window_minutes`, Figtree 40) for whole-degree sensors, and a 2 °F minimum gap for a scored recovery.
 - **Fixed airport drive** (`airport_drive_minutes`) where Waze can't route: Figtree is SKB + 30 min landing buffer + 45 min ferry and drive.

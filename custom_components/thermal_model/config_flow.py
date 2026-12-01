@@ -12,7 +12,7 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from .const import (
-    CONF_PROFILE, PROFILE_BEACH, PROFILES, CONF_BOUNDARY, CONF_IRRADIANCE_BACKUP,
+    CONF_DOORS_CLOSED, CONF_PROFILE, PROFILE_BEACH, PROFILES, CONF_BOUNDARY, CONF_IRRADIANCE_BACKUP,
     CONF_OUTDOOR_HUMIDITY_BACKUP, CONF_OUTDOOR_TEMP_BACKUP, CONF_WIND_BACKUP, CONF_CONTROL_CLIMATE, CONF_EQUIPMENT_CLIMATE,
     CONF_HISTORY_TEMPERATURE, CONF_HUMIDITY, CONF_IRRADIANCE, CONF_NAME,
     CONF_FORECAST, CONF_OPENINGS, CONF_OUTDOOR_HUMIDITY, CONF_OUTDOOR_TEMP, CONF_TEMPERATURE,
@@ -21,7 +21,7 @@ from .const import (
 
 GLOBAL_KEYS = (CONF_OUTDOOR_TEMP, CONF_OUTDOOR_HUMIDITY, CONF_WIND, CONF_IRRADIANCE,
                CONF_OUTDOOR_TEMP_BACKUP, CONF_OUTDOOR_HUMIDITY_BACKUP, CONF_WIND_BACKUP, CONF_IRRADIANCE_BACKUP,
-               CONF_FORECAST, CONF_OPENINGS)
+               CONF_FORECAST, CONF_OPENINGS, CONF_DOORS_CLOSED)
 ZONE_KEYS = (CONF_CONTROL_CLIMATE, CONF_EQUIPMENT_CLIMATE, CONF_TEMPERATURE,
              CONF_HISTORY_TEMPERATURE, CONF_HUMIDITY, CONF_BOUNDARY)
 
@@ -29,6 +29,7 @@ SENSOR = selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor"))
 CLIMATE = selector.EntitySelector(selector.EntitySelectorConfig(domain="climate"))
 WEATHER = selector.EntitySelector(selector.EntitySelectorConfig(domain="weather"))
 OPENINGS = selector.EntitySelector(selector.EntitySelectorConfig(domain="binary_sensor", multiple=True))
+DOORS = selector.EntitySelector(selector.EntitySelectorConfig(domain=["binary_sensor", "schedule", "input_boolean"]))
 
 
 def _opt(key: str, default: Any) -> vol.Optional:
@@ -47,6 +48,7 @@ def _global_schema(values: dict[str, Any]) -> vol.Schema:
         _opt(CONF_IRRADIANCE_BACKUP, values.get(CONF_IRRADIANCE_BACKUP)): SENSOR,
         _opt(CONF_FORECAST, values.get(CONF_FORECAST)): WEATHER,
         _opt(CONF_OPENINGS, values.get(CONF_OPENINGS)): OPENINGS,
+        _opt(CONF_DOORS_CLOSED, values.get(CONF_DOORS_CLOSED)): DOORS,
     })
 
 
