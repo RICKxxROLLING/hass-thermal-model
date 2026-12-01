@@ -25,7 +25,7 @@ async def async_setup_entry(
         + [WouldStartReturn(coord, z[CONF_NAME]) for z in coord.zones]
         + [WouldStartCostAware(coord, z[CONF_NAME]) for z in coord.zones]
         + [InControl(coord, z[CONF_NAME]) for z in coord.zones]
-        + [ModeReady(coord, "heat"), ModeReady(coord, "cool")]
+        + [ModeReady(coord, mode) for mode in coord.modes]
     )
 
 

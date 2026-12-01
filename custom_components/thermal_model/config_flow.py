@@ -1,4 +1,4 @@
-"""Config and options flow. Defaults are the Beach entity mapping."""
+"""Config and options flow. Defaults come from the chosen property profile (Beach or Figtree Cottage)."""
 
 from __future__ import annotations
 
@@ -12,13 +12,15 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from .const import (
-    BEACH_DEFAULTS, CONF_BOUNDARY, CONF_CONTROL_CLIMATE, CONF_EQUIPMENT_CLIMATE,
+    CONF_PROFILE, PROFILE_BEACH, PROFILES, CONF_BOUNDARY, CONF_IRRADIANCE_BACKUP,
+    CONF_OUTDOOR_HUMIDITY_BACKUP, CONF_OUTDOOR_TEMP_BACKUP, CONF_WIND_BACKUP, CONF_CONTROL_CLIMATE, CONF_EQUIPMENT_CLIMATE,
     CONF_HISTORY_TEMPERATURE, CONF_HUMIDITY, CONF_IRRADIANCE, CONF_NAME,
     CONF_FORECAST, CONF_OPENINGS, CONF_OUTDOOR_HUMIDITY, CONF_OUTDOOR_TEMP, CONF_TEMPERATURE,
     CONF_WIND, CONF_ZONES, DOMAIN,
 )
 
 GLOBAL_KEYS = (CONF_OUTDOOR_TEMP, CONF_OUTDOOR_HUMIDITY, CONF_WIND, CONF_IRRADIANCE,
+               CONF_OUTDOOR_TEMP_BACKUP, CONF_OUTDOOR_HUMIDITY_BACKUP, CONF_WIND_BACKUP, CONF_IRRADIANCE_BACKUP,
                CONF_FORECAST, CONF_OPENINGS)
 ZONE_KEYS = (CONF_CONTROL_CLIMATE, CONF_EQUIPMENT_CLIMATE, CONF_TEMPERATURE,
              CONF_HISTORY_TEMPERATURE, CONF_HUMIDITY, CONF_BOUNDARY)
@@ -39,7 +41,11 @@ def _global_schema(values: dict[str, Any]) -> vol.Schema:
         _opt(CONF_OUTDOOR_HUMIDITY, values.get(CONF_OUTDOOR_HUMIDITY)): SENSOR,
         _opt(CONF_WIND, values.get(CONF_WIND)): SENSOR,
         _opt(CONF_IRRADIANCE, values.get(CONF_IRRADIANCE)): SENSOR,
-        _opt(CONF_FORECAST, values.get(CONF_FORECAST, "weather.forecast_beach")): WEATHER,
+        _opt(CONF_OUTDOOR_TEMP_BACKUP, values.get(CONF_OUTDOOR_TEMP_BACKUP)): SENSOR,
+        _opt(CONF_OUTDOOR_HUMIDITY_BACKUP, values.get(CONF_OUTDOOR_HUMIDITY_BACKUP)): SENSOR,
+        _opt(CONF_WIND_BACKUP, values.get(CONF_WIND_BACKUP)): SENSOR,
+        _opt(CONF_IRRADIANCE_BACKUP, values.get(CONF_IRRADIANCE_BACKUP)): SENSOR,
+        _opt(CONF_FORECAST, values.get(CONF_FORECAST)): WEATHER,
         _opt(CONF_OPENINGS, values.get(CONF_OPENINGS)): OPENINGS,
     })
 
@@ -55,23 +61,37 @@ def _zone_schema(zone: dict[str, Any]) -> vol.Schema:
     })
 
 
+PROFILE_SCHEMA = vol.Schema({
+    vol.Required(CONF_PROFILE, default=PROFILE_BEACH): selector.SelectSelector(
+        selector.SelectSelectorConfig(options=list(PROFILES), translation_key="profile")),
+})
+
+
 class ThermalModelConfigFlow(ConfigFlow, domain=DOMAIN):
-    """Set up from the Beach defaults; each zone gets its own confirm step."""
+    """Pick a property profile, then confirm its entities; each zone gets its own step."""
 
     VERSION = 1
 
     def __init__(self) -> None:
-        self._data: dict[str, Any] = copy.deepcopy(BEACH_DEFAULTS)
+        self._data: dict[str, Any] = {}
         self._zone_index = 0
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         await self.async_set_unique_id(DOMAIN)
         self._abort_if_unique_id_configured()
         if user_input is not None:
+            profile = user_input.get(CONF_PROFILE) or PROFILE_BEACH
+            self._data = copy.deepcopy(PROFILES[profile])
+            self._data[CONF_PROFILE] = profile
+            return await self.async_step_globals()
+        return self.async_show_form(step_id="user", data_schema=PROFILE_SCHEMA)
+
+    async def async_step_globals(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if user_input is not None:
             for key in GLOBAL_KEYS:
                 self._data[key] = user_input.get(key)
             return await self.async_step_zone()
-        return self.async_show_form(step_id="user", data_schema=_global_schema(self._data))
+        return self.async_show_form(step_id="globals", data_schema=_global_schema(self._data))
 
     async def async_step_zone(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         zone = self._data[CONF_ZONES][self._zone_index]
@@ -80,7 +100,8 @@ class ThermalModelConfigFlow(ConfigFlow, domain=DOMAIN):
                 zone[key] = user_input.get(key)
             self._zone_index += 1
             if self._zone_index >= len(self._data[CONF_ZONES]):
-                return self.async_create_entry(title="Beach thermal model", data=self._data)
+                title = "Figtree Cottage" if self._data.get(CONF_PROFILE) != PROFILE_BEACH else "Beach"
+                return self.async_create_entry(title=f"{title} thermal model", data=self._data)
             zone = self._data[CONF_ZONES][self._zone_index]
         return self.async_show_form(
             step_id="zone", data_schema=_zone_schema(zone),

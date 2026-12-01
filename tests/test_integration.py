@@ -62,6 +62,8 @@ async def test_config_flow_creates_beach_entry(hass: HomeAssistant) -> None:
     set_beach_states(hass)
     result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
     assert result["type"] == "form" and result["step_id"] == "user"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"profile": "beach"})
+    assert result["type"] == "form" and result["step_id"] == "globals"
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {
         "outdoor_temperature": "sensor.weather_station_temperature",
         "outdoor_humidity": "sensor.weather_station_humidity",

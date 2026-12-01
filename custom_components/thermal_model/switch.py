@@ -18,7 +18,7 @@ async def async_setup_entry(
 ) -> None:
     coord: ThermalCoordinator = entry.runtime_data
     toggles = [RoomInUse(coord, zone, r.name) for zone, rooms in coord.rooms.items() for r in rooms if r.toggle]
-    async_add_entities([LiveControl(coord, "heat"), LiveControl(coord, "cool"), *toggles])
+    async_add_entities([*(LiveControl(coord, mode) for mode in coord.modes), *toggles])
 
 
 class LiveControl(CoordinatorEntity[ThermalCoordinator], SwitchEntity):

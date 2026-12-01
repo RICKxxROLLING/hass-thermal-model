@@ -27,7 +27,7 @@ from homeassistant.exceptions import HomeAssistantError, TemplateError
 from homeassistant.helpers.template import Template
 
 from .const import (
-    BEACH_DEFAULTS, BLOCKS, CONF_FORECAST, CONF_OPENINGS, CONF_SCHEDULE_KEY, FORECAST_REFRESH_MINUTES,
+    BLOCKS, CONF_FORECAST, CONF_OPENINGS, CONF_SCHEDULE_KEY, FORECAST_REFRESH_MINUTES,
     NEXT_BLOCK, OLD_LEAD, OLD_OUTDOOR, OLD_RATE, OLD_RECOVERING, PATH_EVERY, PATH_MINUTES,
     SCHED_AUTO_BAND, SCHED_AWAY, SCHED_BLOCK, SCHED_HOLD, SCHED_MANUAL, SCHED_MAX_LEAD,
     SCHED_SETPOINT, SCORECARD_KEEP, SCORECARD_MAX_MINUTES, SCORECARD_MIN_GAP,
@@ -47,6 +47,11 @@ from .const import (
     COST_EXTRA_LOOKBACK, COST_STEP_MINUTES, COST_TAIL_MINUTES, DEFAULT_IMPORT_RATE, ROOM_LAYOUT,
     AUX_MAX_OUTDOOR, AUX_OUTDOOR_WEATHER, CONF_AUX_MAX_OUTDOOR, CONF_AUX_OUTDOOR,
     PRIORITY_MIN_WRITE_MINUTES, PRIORITY_OFFSET,
+)
+from .const import (
+    COMMANDED_FULL_GAP, CONF_AIRPORT_DRIVE_MINUTES, CONF_APPLIANCES_OFF, CONF_COOLING_ONLY,
+    CONF_DOORS_CLOSED, CONF_SCORECARD_MIN_GAP, CONF_STAGE_SOURCE, CONF_WINDOW_MINUTES,
+    STAGE_COMMANDED, profile_defaults, BACKUP_SUFFIX, SOURCE_MAX_AGE_MINUTES,
 )
 from .cost import BaseLoad, PowerModel, Tariff, choose_start, price_plan, pv_kw_at
 from .control import (
@@ -103,6 +108,48 @@ def stage_from_states(equip: State | None, control: State | None) -> tuple[float
     return 0.0, 0.0, 0.0, True
 
 
+def commanded_stage(control: State | None, tin: float | None) -> tuple[float, bool, bool]:
+    """(cool effort, equipment active, effort known) for an IR-controlled unit.
+
+    The unit (e.g. via a Cielo bridge) reports only what it was told: mode and
+    setpoint. In cool mode at least COMMANDED_FULL_GAP above the setpoint an
+    inverter runs flat out; at or just around the setpoint it throttles to an
+    unknown level, so those minutes are marked unknown and kept out of learning.
+    Below the setpoint, or off / fan only, it isn't cooling.
+    """
+    if control is None or control.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+        return 0.0, False, False
+    mode = control.state
+    if mode in ("off", "fan_only"):
+        return 0.0, False, True
+    if mode != "cool":
+        return 0.0, False, False          # dry / heat / auto: effort unknown
+    sp = _num(control.attributes.get("temperature"))
+    if sp is None or tin is None:
+        return 0.0, False, False
+    if tin >= sp + COMMANDED_FULL_GAP:
+        return 1.0, True, True
+    if tin <= sp - COMMANDED_FULL_GAP:
+        return 0.0, False, True
+    return 0.0, tin > sp, False
+
+
+def zone_stage(z: dict[str, Any], equip: State | None, control: State | None, tin: float | None,
+               cooling_only: bool) -> tuple[float, float, float, bool, bool | None, bool]:
+    """(hp, aux, cool, aux_known, active, effort_known) for one zone.
+
+    `active` is None for equipment-reporting zones: the scorecard then reads the
+    stage itself, exactly as before v0.7.
+    """
+    if z.get(CONF_STAGE_SOURCE) == STAGE_COMMANDED:
+        cool, active, known = commanded_stage(control, tin)
+        return 0.0, 0.0, cool, True, active, known
+    hp, aux, cool, aux_known = stage_from_states(equip, control)
+    if cooling_only:
+        hp = aux = 0.0
+    return hp, aux, cool, aux_known, None, True
+
+
 def stage_name(hp: float, aux: float, cool: float) -> str:
     if cool > 0.5:
         return "cooling"
@@ -124,14 +171,20 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             update_interval=timedelta(seconds=SAMPLE_SECONDS),
         )
         self.cfg = {**entry.data, **entry.options}
-        # Entries created before v0.2 have no forecast key; give them the Beach default.
-        self.cfg.setdefault(CONF_FORECAST, BEACH_DEFAULTS[CONF_FORECAST])
+        # Entries created before v0.7 have no profile key: they are Beach.
+        self.defaults = profile_defaults(self.cfg)
+        # Entries created before v0.2 have no forecast key; give them the profile default.
+        self.cfg.setdefault(CONF_FORECAST, self.defaults[CONF_FORECAST])
         self.cfg.setdefault(CONF_OPENINGS, [])
         for key in (CONF_PEOPLE, CONF_AIRPORT_DRIVE, CONF_FLIGHT_CALENDARS, CONF_AIRPORTS, CONF_LANDING_BUFFER,
                     CONF_HOUSE_LOAD, CONF_PV_FORECAST, CONF_IMPORT_RATE, CONF_EXPORT_RATE, CONF_CO2):
-            self.cfg.setdefault(key, BEACH_DEFAULTS[key])
+            self.cfg.setdefault(key, self.defaults[key])
+        self.cooling_only = bool(self.cfg.get(CONF_COOLING_ONLY))
+        self.modes: tuple[str, ...] = ("cool",) if self.cooling_only else ("heat", "cool")
+        self.window_minutes = int(self.cfg.get(CONF_WINDOW_MINUTES) or WINDOW_MINUTES)
+        self.weather_sources: dict[str, str | None] = {}   # input → entity actually used
         self.zones: list[dict[str, Any]] = [dict(z) for z in self.cfg[CONF_ZONES]]
-        defaults = {d[CONF_NAME]: d for d in BEACH_DEFAULTS[CONF_ZONES]}
+        defaults = {d[CONF_NAME]: d for d in self.defaults[CONF_ZONES]}
         for z in self.zones:
             z.setdefault(CONF_ROOMS, (defaults.get(z[CONF_NAME]) or {}).get(CONF_ROOMS, []))
             z.setdefault(CONF_POWER, (defaults.get(z[CONF_NAME]) or {}).get(CONF_POWER))
@@ -155,7 +208,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             prior = dict(ZONE_PRIORS.get(z[CONF_NAME], {}))
             for face, w in (z.get(CONF_SOLAR_PRIOR) or {}).items():
                 prior[f"solar_{face}"] = (float(w), 0.2 if face == "n" else 1.0)
-            self.models[z[CONF_NAME]] = ZoneModel(prior=prior)
+            extras = tuple(f for f, used in (("coupling_closed", bool(self.cfg.get(CONF_DOORS_CLOSED))),
+                                             ("appliance", bool(z.get(CONF_APPLIANCES_OFF)))) if used)
+            self.models[z[CONF_NAME]] = ZoneModel(prior=prior, extras=extras)
         self.buffers: dict[str, deque[Sample]] = {
             z[CONF_NAME]: deque(maxlen=BUFFER_MINUTES + 10) for z in self.zones
         }
@@ -171,7 +226,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_ghi: float | None = None
         self.schedule: dict[str, Any] = {}
         self._cal: dict[str, dict[str, dict[str, Any]]] = {}
-        self.scorecard = Scorecard(keep=SCORECARD_KEEP, min_gap=SCORECARD_MIN_GAP,
+        self.scorecard = Scorecard(keep=SCORECARD_KEEP,
+                                   min_gap=float(self.cfg.get(CONF_SCORECARD_MIN_GAP) or SCORECARD_MIN_GAP),
                                    max_minutes=SCORECARD_MAX_MINUTES)
         self.manual_flight: dict[str, Any] = {"number": None, "scheduled": None}
         self.calendar_flights: list[Flight] = []
@@ -232,7 +288,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def reset_zone(self, name: str) -> None:
         old = self.models[name]
-        self.models[name] = ZoneModel(prior=old.prior, forgetting=old.lam)
+        self.models[name] = ZoneModel(prior=old.prior, forgetting=old.lam, extras=old.extras)
         self._outputs_dirty = True
 
     # ---------------- sampling ----------------
@@ -259,9 +315,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         now = dt_util.utcnow()
         local = dt_util.as_local(now)
         hour = local.hour + local.minute / 60
-        tout = self._value(self.cfg.get(CONF_OUTDOOR_TEMP))
-        wind = self._value(self.cfg.get(CONF_WIND)) or 0.0
-        ghi = self._value(self.cfg.get(CONF_IRRADIANCE)) or 0.0
+        tout = self._weather(CONF_OUTDOOR_TEMP)
+        wind = self._weather(CONF_WIND) or 0.0
+        ghi = self._weather(CONF_IRRADIANCE) or 0.0
         self._last_ghi = ghi
         az, el = sun_position(now, self.hass.config.latitude, self.hass.config.longitude)
         solar = facade_irradiance(ghi, az, el)
@@ -270,11 +326,13 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             (st := self._state(e)) is not None and st.state == "on"
             for e in (self.cfg.get(CONF_OPENINGS) or [])
         )
+        door = self._door(self._state(self.cfg.get(CONF_DOORS_CLOSED)))
         out: dict[str, Sample] = {}
         for z in self.zones:
             name = z[CONF_NAME]
-            hp, aux, cool, aux_known = stage_from_states(
-                self._state(z.get(CONF_EQUIPMENT_CLIMATE)), self._state(z.get(CONF_CONTROL_CLIMATE))
+            hp, aux, cool, aux_known, active, known = zone_stage(
+                z, self._state(z.get(CONF_EQUIPMENT_CLIMATE)), self._state(z.get(CONF_CONTROL_CLIMATE)),
+                tins[name], self.cooling_only,
             )
             others = [v for n, v in tins.items() if n != name and v is not None]
             out[name] = Sample(
@@ -283,9 +341,51 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 tbound=self._value(z.get(CONF_BOUNDARY)),
                 solar=solar, hp=hp, aux=aux, cool=cool,
                 rh=self._value(z.get(CONF_HUMIDITY)), hour=hour, aux_known=aux_known,
-                excluded=opened,
+                excluded=opened or not known,
+                door=door, appliance=self._appliance(self._state(z.get(CONF_APPLIANCES_OFF))),
+                active=active,
             )
         return out
+
+    def _weather(self, key: str) -> float | None:
+        """A weather input from its primary entity, or its backup when the primary is out.
+
+        With no backup configured this is exactly the primary's value (the Beach behaviour).
+        """
+        primary, backup = self.cfg.get(key), self.cfg.get(key + BACKUP_SUFFIX)
+        st = self._state(primary)
+        v = _num(st.state) if st is not None else None
+        if not backup:
+            self.weather_sources[key] = primary if v is not None else None
+            return v
+        if v is not None:
+            seen = st.last_reported or st.last_updated
+            if (dt_util.utcnow() - seen).total_seconds() <= SOURCE_MAX_AGE_MINUTES * 60:
+                self.weather_sources[key] = primary
+                return v
+        b = self._value(backup)
+        self.weather_sources[key] = backup if b is not None else None
+        return b
+
+    @staticmethod
+    def _door(st: State | None) -> float:
+        """1.0 = interior doors open. Without a doors-closed entity they always count as open."""
+        return 0.0 if st is not None and st.state == "on" else 1.0
+
+    @staticmethod
+    def _appliance(st: State | None) -> float:
+        """1.0 while the zone's switchable appliances run (their "appliances off" entity is off)."""
+        return 1.0 if st is not None and st.state == "off" else 0.0
+
+    def _door_flip(self) -> tuple[int, float] | None:
+        """(minutes from now, door value after) when the doors-closed entity is a schedule."""
+        st = self._state(self.cfg.get(CONF_DOORS_CLOSED))
+        nxt = st.attributes.get("next_event") if st is not None else None
+        when = dt_util.parse_datetime(nxt) if isinstance(nxt, str) else nxt
+        if not isinstance(when, datetime):
+            return None
+        minutes = int((when - dt_util.utcnow()).total_seconds() // 60)
+        return (minutes, 1.0 - self._door(st)) if minutes >= 0 else None
 
     # ---------------- main loop ----------------
 
@@ -299,7 +399,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if learn_tick and not self.backfill_running:
             for name, buf in self.buffers.items():
                 model = self.models[name]
-                w = build_window(list(buf), WINDOW_MINUTES)
+                w = build_window(list(buf), self.window_minutes)
                 if w is not None and w.t_end > model.last_t:
                     model.update(w.tin, w.inputs, w.rate, w.weight)
                     model.last_t = w.t_end
@@ -348,6 +448,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _aux_available(self, samples: dict[str, Sample], fc: Forecast | None, minutes: int = 120) -> bool:
         """Aux strips can only run at or below the ecobee's aux max outdoor temperature."""
+        if self.cooling_only:
+            return False
         limit = float(self.cfg.get(CONF_AUX_MAX_OUTDOOR, AUX_MAX_OUTDOOR))
         st = self._state(self.cfg.get(CONF_AUX_OUTDOOR, AUX_OUTDOOR_WEATHER))
         ecobee_now = _num(st.attributes.get("temperature")) if st is not None else None
@@ -553,8 +655,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         events = walk_forward(self.scorecard.events)
         outputs["_control"] = {
             "live": dict(self.live),
-            "heat": mode_readiness(events, "heat", rmse),
-            "cool": mode_readiness(events, "cool", rmse),
+            **{m: mode_readiness(events, m, rmse) for m in self.modes},
             "log": self.control_log[-10:],
         }
         sched = self.schedule or {}
@@ -843,9 +944,11 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         people = self._people()
         if not people:
             return Eta()
+        drive = self._value(self.cfg.get(CONF_AIRPORT_DRIVE))
+        if drive is None and self.cfg.get(CONF_AIRPORT_DRIVE_MINUTES) is not None:
+            drive = float(self.cfg[CONF_AIRPORT_DRIVE_MINUTES])   # no Waze: a fixed trip
         return house_eta(
-            dt_util.utcnow().timestamp(), people, self.flights,
-            self._value(self.cfg.get(CONF_AIRPORT_DRIVE)),
+            dt_util.utcnow().timestamp(), people, self.flights, drive,
             landing_buffer=float(self.cfg.get(CONF_LANDING_BUFFER) or 30),
         )
 
@@ -956,8 +1059,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             name = z[CONF_NAME]
             s = samples[name]
             p = prev.get(name)
-            running = s.hp > 0.5 or s.aux > 0.5 or s.cool > 0.5
-            was_running = p is not None and (p.hp > 0.5 or p.aux > 0.5 or p.cool > 0.5)
+            running = self._running(s)
+            was_running = p is not None and self._running(p)
             mode, target = self._zone_target(z, s.tin) if s.tin is not None else (None, None)
             old = None
             if mode in ("heat", "cool") and target is not None and s.tin is not None:
@@ -976,11 +1079,18 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 started = True
         return started
 
+    @staticmethod
+    def _running(s: Sample) -> bool:
+        if s.active is not None:
+            return s.active
+        return s.hp > 0.5 or s.aux > 0.5 or s.cool > 0.5
+
     def _inputs_from_sample(self, s: Sample, **override: Any) -> Inputs:
         x = Inputs(
             tout=s.tout if s.tout is not None else 60.0, wind=s.wind, tother=s.tother,
             tbound=s.tbound, solar=dict(s.solar), hp=s.hp, aux=s.aux, cool=s.cool,
             rh=s.rh if s.rh is not None else 50.0, hour=s.hour,
+            door=s.door, appliance=s.appliance,
         )
         for k, v in override.items():
             setattr(x, k, v)
@@ -992,6 +1102,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if st is None:
             return None, None
         mode = st.state
+        if self.cooling_only and mode in ("heat", "heat_cool", "auto"):
+            return mode, None
         if mode == "heat":
             return "heat", _num(st.attributes.get("temperature"))
         if mode == "cool":
@@ -1025,6 +1137,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """minute → {zone: Inputs}, following the forecast when one is available."""
         offset = (dt_util.now().utcoffset() or timedelta(0)).total_seconds() / 3600.0
         stages = stages or {}
+        flip = self._door_flip()
 
         def fn(minute: int) -> dict[str, Inputs]:
             w = fc.at(minute) if fc is not None else None
@@ -1041,10 +1154,12 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     solar = dict(s.solar)
                     hour = (s.hour + minute / 60.0) % 24
                 st = stages.get(n, {})
+                door = flip[1] if flip is not None and minute >= flip[0] else s.door
                 out[n] = Inputs(
                     tout=tout, wind=wind, tother=s.tother, tbound=s.tbound, solar=solar,
                     hp=st.get("hp", s.hp), aux=st.get("aux", s.aux), cool=st.get("cool", s.cool),
                     rh=s.rh if s.rh is not None else 50.0, hour=hour,
+                    door=door, appliance=s.appliance,
                 )
             return out
 
@@ -1257,7 +1372,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         sched = sched or {}
         out: dict[str, Any] = {}
         events = list(self.scorecard.events)
-        self._cal = {z[CONF_NAME]: {m: recovery_factor(events, z[CONF_NAME], m) for m in ("heat", "cool")}
+        self._cal = {z[CONF_NAME]: {m: recovery_factor(events, z[CONF_NAME], m) for m in self.modes}
                      for z in self.zones}
         tins = {n: s.tin for n, s in samples.items()}
         have_all = all(v is not None and samples[n].tout is not None for n, v in tins.items())
@@ -1297,15 +1412,16 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             zo["cool_ready"] = fit_ok and model.cool_samples >= READY_MIN_MODE_SAMPLES
             zo["drift_ready"] = fit_ok
             season_cool = s.tout is not None and s.tout >= 66
-            zo["ready"] = zo["cool_ready"] if season_cool else zo["heat_ready"]
+            zo["ready"] = zo["cool_ready"] if (season_cool or self.cooling_only) else zo["heat_ready"]
             if s.tin is None or s.tout is None:
                 out[name] = zo
                 continue
             off = self._inputs_from_sample(s, hp=0.0, aux=0.0, cool=0.0)
             zo["free_float"] = model.free_float(off)
             zo["temp_in_60"] = temp_60.get(name)
-            zo["heat_rate"] = model.rate(s.tin, self._inputs_from_sample(s, hp=1.0, aux=0.0, cool=0.0))
-            zo["heat_rate_aux"] = model.rate(s.tin, self._inputs_from_sample(s, hp=1.0, aux=1.0, cool=0.0))
+            if not self.cooling_only:
+                zo["heat_rate"] = model.rate(s.tin, self._inputs_from_sample(s, hp=1.0, aux=0.0, cool=0.0))
+                zo["heat_rate_aux"] = model.rate(s.tin, self._inputs_from_sample(s, hp=1.0, aux=1.0, cool=0.0))
             zo["cool_rate"] = model.rate(s.tin, self._inputs_from_sample(s, hp=0.0, aux=0.0, cool=1.0))
             zo["drift_rate"] = model.rate(s.tin, off)
 
@@ -1422,6 +1538,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "backfill_running": self.backfill_running,
             "backfill_summary": self.backfill_summary,
             "forecast": fc is not None,
+            "weather_sources": dict(self.weather_sources),
             "schedule": {k: v for k, v in sched.items() if k != "zones"},
         }
         return out
@@ -1515,13 +1632,15 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             end = dt_util.utcnow()
             start = end - timedelta(days=days)
+            weather_keys = (CONF_OUTDOOR_TEMP, CONF_WIND, CONF_IRRADIANCE)
             ids: set[str] = {
-                e for e in (self.cfg.get(CONF_OUTDOOR_TEMP), self.cfg.get(CONF_WIND),
-                            self.cfg.get(CONF_IRRADIANCE)) if e
+                e for e in (*(self.cfg.get(k) for k in weather_keys),
+                            *(self.cfg.get(k + BACKUP_SUFFIX) for k in weather_keys),
+                            self.cfg.get(CONF_DOORS_CLOSED)) if e
             }
             for z in self.zones:
                 for key in (CONF_CONTROL_CLIMATE, CONF_EQUIPMENT_CLIMATE, CONF_HISTORY_TEMPERATURE,
-                            CONF_TEMPERATURE, CONF_HUMIDITY, CONF_BOUNDARY):
+                            CONF_TEMPERATURE, CONF_HUMIDITY, CONF_BOUNDARY, CONF_APPLIANCES_OFF):
                     if z.get(key):
                         ids.add(z[key])
             states = await get_instance(self.hass).async_add_executor_job(
@@ -1564,6 +1683,11 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             st = get(eid, t)
             return _num(st.state) if st else None
 
+        def weather(key: str, t: datetime) -> float | None:
+            v = val(self.cfg.get(key), t)
+            backup = self.cfg.get(key + BACKUP_SUFFIX)
+            return v if v is not None or not backup else val(backup, t)
+
         bufs: dict[str, deque[Sample]] = {z[CONF_NAME]: deque(maxlen=BUFFER_MINUTES + 10) for z in self.zones}
         counts = {z[CONF_NAME]: {"windows": 0, "rejected_before": self.models[z[CONF_NAME]].rejected}
                   for z in self.zones}
@@ -1572,9 +1696,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         while t <= end:
             local = dt_util.as_local(t)
             hour = local.hour + local.minute / 60
-            tout = val(self.cfg.get(CONF_OUTDOOR_TEMP), t)
-            wind = val(self.cfg.get(CONF_WIND), t) or 0.0
-            ghi = val(self.cfg.get(CONF_IRRADIANCE), t) or 0.0
+            tout = weather(CONF_OUTDOOR_TEMP, t)
+            wind = weather(CONF_WIND, t) or 0.0
+            ghi = weather(CONF_IRRADIANCE, t) or 0.0
             az, el = sun_position(t, lat, lon)
             solar = facade_irradiance(ghi, az, el)
             tins: dict[str, float | None] = {}
@@ -1588,10 +1712,12 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             if tin is not None:
                                 break
                 tins[z[CONF_NAME]] = tin
+            door = self._door(get(self.cfg.get(CONF_DOORS_CLOSED), t))
             for z in self.zones:
                 name = z[CONF_NAME]
-                hp, aux, cool, aux_known = stage_from_states(
-                    get(z.get(CONF_EQUIPMENT_CLIMATE), t), get(z.get(CONF_CONTROL_CLIMATE), t)
+                hp, aux, cool, aux_known, active, known = zone_stage(
+                    z, get(z.get(CONF_EQUIPMENT_CLIMATE), t), get(z.get(CONF_CONTROL_CLIMATE), t),
+                    tins[name], self.cooling_only,
                 )
                 others = [v for n, v in tins.items() if n != name and v is not None]
                 bufs[name].append(Sample(
@@ -1599,13 +1725,15 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     tother=sum(others) / len(others) if others else None,
                     tbound=val(z.get(CONF_BOUNDARY), t), solar=solar,
                     hp=hp, aux=aux, cool=cool, rh=val(z.get(CONF_HUMIDITY), t),
-                    hour=hour, aux_known=aux_known,
+                    hour=hour, aux_known=aux_known, excluded=not known,
+                    door=door, appliance=self._appliance(get(z.get(CONF_APPLIANCES_OFF), t)),
+                    active=active,
                 ))
             minute += 1
             if minute % LEARN_EVERY_MINUTES == 0:
                 for name, buf in bufs.items():
                     model = self.models[name]
-                    w = build_window(list(buf), WINDOW_MINUTES)
+                    w = build_window(list(buf), self.window_minutes)
                     if w is None or w.t_end <= model.last_t:
                         continue  # already learned this stretch
                     if model.update(w.tin, w.inputs, w.rate, w.weight):
