@@ -56,6 +56,7 @@ from .control import (
 from .eta import Eta, Flight, Person, apply_tracking, flights_from_events, haversine_km, house_eta, normalise_flight
 from .forecast import Forecast, hour_of
 from .model import Inputs, Setpoint, ZoneModel, joint_simulate, joint_time_to, thermostat_path
+from .calibration import recovery_factor, scale, walk_forward
 from .scorecard import Scorecard, old_linear_minutes
 from .rooms import (
     ROLE_COMFORT, OCCUPIED_RECENT_MIN, Room, RoomOffsets, RoomReading, comfort_temperature,
@@ -169,6 +170,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._forecast_at = 0.0
         self._last_ghi: float | None = None
         self.schedule: dict[str, Any] = {}
+        self._cal: dict[str, dict[str, dict[str, Any]]] = {}
         self.scorecard = Scorecard(keep=SCORECARD_KEEP, min_gap=SCORECARD_MIN_GAP,
                                    max_minutes=SCORECARD_MAX_MINUTES)
         self.manual_flight: dict[str, Any] = {"number": None, "scheduled": None}
@@ -325,10 +327,13 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             for z in self.zones:
                 zo = outputs.get(z[CONF_NAME], {})
                 self.scorecard.fill_new_prediction(
-                    z[CONF_NAME], zo.get("time_to_target"), zo.get("time_to_target_p90"))
+                    z[CONF_NAME], zo.get("time_to_target"), zo.get("time_to_target_p90"),
+                    zo.get("time_to_target_raw"))
+            scored = walk_forward(self.scorecard.events)
             for name in self.models:
                 if name in outputs:
-                    outputs[name]["scorecard"] = self.scorecard.stats(name)
+                    outputs[name]["scorecard"] = {**self.scorecard.stats(name, scored),
+                                                  "correction": outputs[name].get("recovery_correction")}
         else:
             outputs = self.data
         outputs = dict(outputs)
@@ -545,7 +550,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _apply_control(self, samples: dict[str, Sample], outputs: dict[str, Any]) -> None:
         """Readiness per mode, who is in charge of each floor, and the live actions."""
         rmse = {z[CONF_NAME]: self.models[z[CONF_NAME]].rmse_1h for z in self.zones}
-        events = self.scorecard.events
+        events = walk_forward(self.scorecard.events)
         outputs["_control"] = {
             "live": dict(self.live),
             "heat": mode_readiness(events, "heat", rmse),
@@ -1229,7 +1234,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "lead": 0, "lead_p90": 0, "start_at": None, "would_start": False,
             }
             if eta.eta is not None and need > 0 and t is not None:
-                res = joint_time_to(self.models, tins, fn, name, t, 1440, draws=20)
+                raw = joint_time_to(self.models, tins, fn, name, t, 1440, draws=20)
+                res = scale(raw, self._k(name, d))
+                plan["lead_raw"] = raw["minutes"]
                 lead90 = res["p90"] or res["minutes"]
                 plan.update(lead=res["minutes"], lead_p10=res["p10"], lead_p90=res["p90"])
                 if lead90 is not None:
@@ -1242,9 +1249,16 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     plan["unreachable"] = True
             out[name]["return"] = plan
 
+    def _k(self, name: str, mode: str | None) -> float:
+        """Recovery self-correction factor for a zone and mode (1.0 = none)."""
+        return (self._cal.get(name, {}).get(mode or "", {}) or {}).get("factor", 1.0)
+
     def _compute_outputs(self, samples: dict[str, Sample], sched: dict[str, Any] | None = None) -> dict[str, Any]:
         sched = sched or {}
         out: dict[str, Any] = {}
+        events = list(self.scorecard.events)
+        self._cal = {z[CONF_NAME]: {m: recovery_factor(events, z[CONF_NAME], m) for m in ("heat", "cool")}
+                     for z in self.zones}
         tins = {n: s.tin for n, s in samples.items()}
         have_all = all(v is not None and samples[n].tout is not None for n, v in tins.items())
         fc = self._forecast(samples)
@@ -1274,6 +1288,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "params": model.named_params(),
                 "param_std": [round(v, 4) for v in model.param_std()],
                 "forecast": fc is not None,
+                "recovery_correction": self._cal.get(name),
             }
             fit_ok = (model.updates >= READY_MIN_UPDATES
                       and model.rmse_1h is not None and model.rmse_1h <= READY_MAX_RMSE)
@@ -1308,7 +1323,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         o_mode = mode if on == name else self._zone_target(oz, tins[on])[0]
                         stages[on] = self._stage(o_mode)
                     fn = self._inputs_fn(samples, fc, stages)
-                    res = joint_time_to(self.models, tins, fn, name, target, 480, draws=20)
+                    raw = joint_time_to(self.models, tins, fn, name, target, 480, draws=20)
+                    res = scale(raw, self._k(name, mode))
+                    zo["time_to_target_raw"] = raw["minutes"]
                     zo["time_to_target"] = res["minutes"]
                     zo["time_to_target_p10"] = res["p10"]
                     zo["time_to_target_p90"] = res["p90"]
@@ -1348,7 +1365,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if need <= 0 or tgt is None:
                     nb.update(lead=0, lead_p10=0, lead_p90=0, would_start=False, start_by=None)
                 else:
-                    res = joint_time_to(self.models, tins, fn, name, tgt, 480, draws=20)
+                    raw = joint_time_to(self.models, tins, fn, name, tgt, 480, draws=20)
+                    res = scale(raw, self._k(name, d))
+                    nb["lead_raw"] = raw["minutes"]
                     lead_c, lead_90 = res["minutes"], res["p90"] or res["minutes"]
                     nb.update(lead=lead_c, lead_p10=res["p10"], lead_p90=res["p90"])
                     if d == "heat" and self._aux_available(samples, fc):

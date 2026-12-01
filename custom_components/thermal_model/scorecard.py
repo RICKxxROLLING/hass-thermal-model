@@ -27,6 +27,7 @@ class Recovery:
     target: float
     pred_new: float | None = None
     pred_new_p90: float | None = None
+    pred_raw: float | None = None      # before the self-correction (calibration.py)
     pred_old: float | None = None
     aux_minutes: int = 0
     actual: float | None = None
@@ -82,11 +83,13 @@ class Scorecard:
         self.active[zone] = Recovery(zone=zone, t0=t0, mode=mode, tin0=tin0, target=target,
                                      pred_old=old_prediction)
 
-    def fill_new_prediction(self, zone: str, minutes: float | None, p90: float | None) -> None:
+    def fill_new_prediction(self, zone: str, minutes: float | None, p90: float | None,
+                            raw: float | None = None) -> None:
         rec = self.active.get(zone)
         if rec is not None and rec.pred_new is None and minutes is not None:
             rec.pred_new = minutes
             rec.pred_new_p90 = p90
+            rec.pred_raw = raw if raw is not None else minutes
 
     def _finish(self, zone: str, now: float, outcome: str) -> None:
         rec = self.active.pop(zone)
@@ -95,8 +98,8 @@ class Scorecard:
             self.events.append(asdict(rec))
             self.events = self.events[-self.keep:]
 
-    def stats(self, zone: str) -> dict[str, Any]:
-        evs = [e for e in self.events if e["zone"] == zone and e["outcome"] == "reached"]
+    def stats(self, zone: str, events: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        evs = [e for e in (self.events if events is None else events) if e["zone"] == zone and e["outcome"] == "reached"]
         new_err = [abs(e["pred_new"] - e["actual"]) for e in evs if e["pred_new"] is not None]
         old_err = [abs(e["pred_old"] - e["actual"]) for e in evs if e["pred_old"] is not None]
         both = [e for e in evs if e["pred_new"] is not None and e["pred_old"] is not None]
@@ -120,7 +123,8 @@ class Scorecard:
             "running": asdict(active) if active else None,
             "last": [
                 {k: (round(v, 1) if isinstance(v, float) else v) for k, v in e.items()
-                 if k in ("t0", "mode", "tin0", "target", "actual", "pred_new", "pred_old", "aux_minutes")}
+                 if k in ("t0", "mode", "tin0", "target", "actual", "pred_new", "pred_raw", "pred_old",
+                          "aux_minutes")}
                 for e in evs[-8:]
             ],
         }
