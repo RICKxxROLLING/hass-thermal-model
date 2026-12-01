@@ -53,6 +53,11 @@ from .const import (
     CONF_DOORS_CLOSED, CONF_SCORECARD_MIN_GAP, CONF_STAGE_SOURCE, CONF_WINDOW_MINUTES,
     STAGE_COMMANDED, profile_defaults, BACKUP_SUFFIX, SOURCE_MAX_AGE_MINUTES,
 )
+from .const import (
+    CONF_COMFORT_BLOCKS, CONF_OCCUPANCY, CONF_PRECOOL_TARGET, PRECOOL_LOOKAHEAD_HOURS,
+    SCHEDULE_REFRESH_MINUTES,
+)
+from .precool import Target, block_intervals, decide, next_target
 from .cost import BaseLoad, PowerModel, Tariff, choose_start, price_plan, pv_kw_at
 from .control import (
     ZoneControlInput, in_control, mode_readiness, should_rearm_away, should_release_away,
@@ -188,6 +193,14 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for z in self.zones:
             z.setdefault(CONF_ROOMS, (defaults.get(z[CONF_NAME]) or {}).get(CONF_ROOMS, []))
             z.setdefault(CONF_POWER, (defaults.get(z[CONF_NAME]) or {}).get(CONF_POWER))
+            # v0.8: entries made earlier pick up their profile's comfort blocks and pre-cool helper.
+            for key in (CONF_COMFORT_BLOCKS, CONF_PRECOOL_TARGET):
+                z.setdefault(key, (defaults.get(z[CONF_NAME]) or {}).get(key))
+        self.cfg.setdefault(CONF_OCCUPANCY, self.defaults.get(CONF_OCCUPANCY))
+        self.precool_zones = [z[CONF_NAME] for z in self.zones if z.get(CONF_COMFORT_BLOCKS)]
+        self.schedules: dict[str, dict] = {}          # schedule entity → weekly config
+        self._schedules_at = 0.0
+        self.precool_active: dict[str, dict[str, float]] = {}   # zone → {"since", "at", "setpoint"}
         self.rooms: dict[str, list[Room]] = {
             z[CONF_NAME]: [Room.from_dict(r) for r in z[CONF_ROOMS]] for z in self.zones
         }
@@ -259,6 +272,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.released_away = dict(data.get("released_away") or {})
         self.control_log = list(data.get("control_log") or [])[-20:]
         self.room_toggles = {k: bool(v) for k, v in (data.get("room_toggles") or {}).items()}
+        self.precool_active = {k: dict(v) for k, v in (data.get("precool_active") or {}).items()
+                               if isinstance(v, dict)}
         self.room_layout = data.get("room_layout")
         if self.room_layout != ROOM_LAYOUT:
             self.reset_room_offsets(None, f"sensor layout {ROOM_LAYOUT}: rooms moved, offsets relearning")
@@ -280,6 +295,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "control_log": self.control_log[-20:],
             "room_toggles": self.room_toggles,
             "room_layout": getattr(self, "room_layout", ROOM_LAYOUT),
+            "precool_active": self.precool_active,
         }
 
     async def async_save(self) -> None:
@@ -414,6 +430,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._refresh_forecast()
         if time.monotonic() - self._calendar_at > CALENDAR_REFRESH_MINUTES * 60:
             await self._refresh_calendar_flights()
+        if self.precool_zones and (time.monotonic() - self._schedules_at > SCHEDULE_REFRESH_MINUTES * 60
+                                   or not self.schedules):
+            await self._refresh_schedules()
         self.flights = self._current_flights()
         await self._request_fr24_tracking()
         self.eta = self._house_eta()
@@ -440,6 +459,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for name, pr in self._room_priority(samples, outputs).items():
             outputs[name] = {**outputs.get(name, {}), "priority": pr}
         await self._apply_control(samples, outputs)
+        if self.precool_zones:
+            await self._apply_precool(outputs)
         if time.monotonic() - self._last_save > SAVE_EVERY_MINUTES * 60:
             await self.async_save()
         return outputs
@@ -670,13 +691,18 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             nb = zo.get("next_block") or {}
             away = self._bool(SCHED_AWAY.format(key=key))
             direction = ret.get("direction") if away else nb.get("direction")
+            if name in self.precool_zones:
+                pc = zo.get("precool") or {}
+                direction = "cool" if (pc.get("would_start") or pc.get("hold")) else None
             ctl = self._state(z.get(CONF_CONTROL_CLIMATE))
             zi = ZoneControlInput(
                 direction=direction if direction in ("heat", "cool") else None,
                 live_heat=self.live["heat"], live_cool=self.live["cool"],
                 tin=samples[name].tin if name in samples else None,
                 rmse=self.models[name].rmse_1h, drift_ready=bool(zo.get("drift_ready")),
-                thermostat_mode=ctl.state if ctl is not None else None,
+                thermostat_mode=("cool" if z.get(CONF_STAGE_SOURCE) == STAGE_COMMANDED and ctl is not None
+                                 and ctl.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+                                 else ctl.state if ctl is not None else None),
                 recovering=self._bool(OLD_RECOVERING.format(key=key)),
                 manual=self._bool(SCHED_MANUAL.format(key=key)),
                 away=away, hold=self._bool(SCHED_HOLD),
@@ -1368,6 +1394,153 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Recovery self-correction factor for a zone and mode (1.0 = none)."""
         return (self._cal.get(name, {}).get(mode or "", {}) or {}).get("factor", 1.0)
 
+    # ---------------- pre-cool (v0.8) ----------------
+
+    async def _refresh_schedules(self) -> None:
+        """Weekly configs of every comfort-block schedule (schedule.get_schedule)."""
+        self._schedules_at = time.monotonic()
+        ids = sorted({b.get("schedule") for z in self.zones for b in (z.get(CONF_COMFORT_BLOCKS) or [])
+                      if b.get("schedule") and self.hass.states.get(b.get("schedule"))})
+        if not ids:
+            return
+        try:
+            resp = await self.hass.services.async_call(
+                "schedule", "get_schedule", {"entity_id": ids}, blocking=True, return_response=True)
+        except (HomeAssistantError, ValueError) as err:
+            _LOGGER.debug("schedule.get_schedule failed: %s", err)
+            return
+        self.schedules = {eid: cfg for eid, cfg in (resp or {}).items() if isinstance(cfg, dict)}
+        self._outputs_dirty = True
+
+    def _occupied(self) -> bool:
+        for eid in self.cfg.get(CONF_OCCUPANCY) or []:
+            st = self._state(eid)
+            if st is None:
+                continue
+            if eid.split(".")[0] in ("person", "device_tracker"):
+                if st.state == "home":
+                    return True
+            elif st.state == "on":
+                return True
+        return False
+
+    def _zone_blocks(self, z: dict[str, Any], now: datetime):
+        blocks = []
+        for b in z.get(CONF_COMFORT_BLOCKS) or []:
+            weekly = self.schedules.get(b.get("schedule"))
+            sp = self._value(b.get("setpoint"))
+            if weekly is None or sp is None:
+                continue
+            blocks += block_intervals(weekly, sp, now, PRECOOL_LOOKAHEAD_HOURS // 24 + 1, dt_util.get_default_time_zone())
+        return blocks
+
+    def _precool_plan(self, samples: dict[str, Sample], fc: Forecast | None,
+                      tins: dict[str, float | None], have_all: bool, out: dict[str, Any]) -> None:
+        """Pre-cool each comfort-block zone for the next block (occupied) or the arrival (away)."""
+        now_dt = dt_util.utcnow()
+        now = now_dt.timestamp()
+        occupied = self._occupied()
+        eta = None if occupied else (self.eta.eta if self.eta and not self.eta.home else None)
+
+        def iso(ts: float | None) -> str | None:
+            return datetime.fromtimestamp(ts, tz=dt_util.UTC).isoformat() if ts else None
+
+        targets: dict[str, Target | None] = {}
+        for z in self.zones:
+            if z[CONF_NAME] in self.precool_zones:
+                targets[z[CONF_NAME]] = next_target(self._zone_blocks(z, now_dt), now, occupied, eta)
+        stages = {}
+        for n, t in targets.items():
+            need = (tins.get(n) - t.setpoint) if (t is not None and tins.get(n) is not None) else 0
+            stages[n] = self._stage("cool" if need > 0 else None)
+        fn = self._inputs_fn(samples, fc, stages)
+
+        for name, tgt in targets.items():
+            tin = tins.get(name)
+            act = self.precool_active.get(name)
+            plan: dict[str, Any] = {
+                "occupied": occupied, "eta": iso(eta), "who": None if occupied else self.eta.who,
+                "active": act is not None, "active_since": iso(act["since"]) if act else None,
+                "status": "no target" if tgt is None else "planned",
+            }
+            lead90 = None
+            if tgt is not None:
+                plan.update(reason=tgt.reason, target=tgt.setpoint, target_at=iso(tgt.at),
+                            needed=round((tin - tgt.setpoint), 2) if tin is not None else None)
+                if have_all and tin is not None and tin - tgt.setpoint > 0.2:
+                    raw = joint_time_to(self.models, tins, fn, name, tgt.setpoint, 1440, draws=20)
+                    res = scale(raw, self._k(name, "cool"))
+                    lead90 = res["p90"] or res["minutes"]
+                    plan.update(lead=res["minutes"], lead_p10=res["p10"], lead_p90=res["p90"], lead_raw=raw["minutes"])
+                    if lead90 is None:
+                        plan["unreachable"] = True
+                elif tin is not None:
+                    plan.update(lead=0, lead_p90=0)
+            d = decide(now, tgt, tin, lead90 if (tgt is not None and tin is not None and tin - tgt.setpoint > 0.2)
+                       else (0 if tgt is not None else None),
+                       occupied, act["since"] if act else None, act["at"] if act else None)
+            plan.update(start_at=iso(d.start_at), would_start=d.would_start, hold=d.hold,
+                        release=d.release_reason)
+            zo = out.setdefault(name, {})
+            zo["precool"] = plan
+            # Feed the existing next-block / return entities so dashboards and sensors keep working.
+            if tgt is not None and tgt.reason == "schedule":
+                zo["next_block"] = {
+                    "next_block": "comfort block", "block_end": iso(tgt.at),
+                    "minutes_left": round((tgt.at - now) / 60, 1), "direction": "cool",
+                    "target": tgt.setpoint, "needed": plan.get("needed"), "lead": plan.get("lead"),
+                    "lead_p10": plan.get("lead_p10"), "lead_p90": plan.get("lead_p90"),
+                    "start_by": plan["start_at"], "would_start": d.would_start, "blocked_by": None,
+                }
+            if tgt is not None and tgt.reason == "arrival":
+                zo["return"] = {
+                    "status": "planned", "eta": iso(eta), "who": self.eta.who, "source": self.eta.source,
+                    "direction": "cool", "target": tgt.setpoint, "target_at": iso(tgt.at),
+                    "needed": plan.get("needed"), "lead": plan.get("lead"), "lead_p90": plan.get("lead_p90"),
+                    "start_at": plan["start_at"], "would_start": d.would_start,
+                }
+
+    async def _apply_precool(self, outputs: dict[str, Any]) -> None:
+        """Track started requests and, when cooling is live and the model in control, set the target helper."""
+        now = dt_util.utcnow().timestamp()
+        for z in self.zones:
+            name = z[CONF_NAME]
+            if name not in self.precool_zones:
+                continue
+            zo = outputs.get(name) or {}
+            plan = zo.get("precool") or {}
+            target_at = dt_util.parse_datetime(plan["target_at"]).timestamp() if plan.get("target_at") else None
+            act = self.precool_active.get(name)
+            if plan.get("release"):
+                if act:
+                    self._log("precool_end", name, plan["release"])
+                self.precool_active.pop(name, None)
+                act = None
+            elif plan.get("would_start") and act is None and target_at:
+                act = {"since": now, "at": target_at, "setpoint": plan.get("target")}
+                self.precool_active[name] = act
+                self._log("precool_start", name, f"{plan.get('reason')}: {plan.get('target')}° by {plan.get('target_at')}")
+            elif act is not None and target_at:
+                act.update(at=target_at, setpoint=plan.get("target", act.get("setpoint")))
+            control = zo.get("control") or {}
+            want = 0.0
+            if act is not None and control.get("in_control") and self.live.get("cool"):
+                want = float(act.get("setpoint") or 0.0)
+            control["precool_request"] = want or None
+            eid = z.get(CONF_PRECOOL_TARGET)
+            st = self._state(eid)
+            if st is None:
+                control["precool_helper"] = "helper missing"
+            else:
+                cur = _num(st.state) or 0.0
+                if abs(cur - want) >= 0.25:
+                    try:
+                        await self.hass.services.async_call("input_number", "set_value",
+                                                            {"entity_id": eid, "value": want})
+                    except HomeAssistantError as err:
+                        _LOGGER.warning("thermal_model pre-cool helper write failed for %s: %s", name, err)
+            outputs[name] = {**zo, "control": control, "precool": {**plan, "active": act is not None}}
+
     def _compute_outputs(self, samples: dict[str, Sample], sched: dict[str, Any] | None = None) -> dict[str, Any]:
         sched = sched or {}
         out: dict[str, Any] = {}
@@ -1506,6 +1679,11 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # ---- return home (shadow): when to start, and how deep the setback may go ----
         self._return_plan(samples, sched, fc, tins, have_all, out)
+        if self.precool_zones:
+            try:
+                self._precool_plan(samples, fc, tins, have_all, out)
+            except Exception:  # noqa: BLE001 - never let the planner take the core outputs down
+                _LOGGER.exception("pre-cool planner failed")
 
         # ---- predicted path: thermostat plan simulated against the forecast ----
         if have_all:

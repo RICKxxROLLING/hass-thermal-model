@@ -169,6 +169,12 @@ SENSORS: tuple[ThermalSensorDescription, ...] = (
         },
     ),
     ThermalSensorDescription(
+        key="precool_start", translation_key="precool_start",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value=lambda z: _ts((z.get("precool") or {}).get("start_at")),
+        attrs=lambda z: {k: v for k, v in (z.get("precool") or {}).items() if k != "start_at"},
+    ),
+    ThermalSensorDescription(
         key="model_rmse", translation_key="model_rmse",
         native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
         state_class=SensorStateClass.MEASUREMENT, suggested_display_precision=2,
@@ -185,6 +191,7 @@ SENSORS: tuple[ThermalSensorDescription, ...] = (
 
 
 HEATING_ONLY = {"heat_rate"}     # not created for a cooling-only house
+PRECOOL_ONLY = {"precool_start"}  # only for zones with comfort blocks
 
 
 async def async_setup_entry(
@@ -193,7 +200,8 @@ async def async_setup_entry(
     coord: ThermalCoordinator = entry.runtime_data
     async_add_entities(
         [ThermalSensor(coord, zone[CONF_NAME], desc) for zone in coord.zones for desc in SENSORS
-         if not (coord.cooling_only and desc.key in HEATING_ONLY)]
+         if not (coord.cooling_only and desc.key in HEATING_ONLY)
+         and not (desc.key in PRECOOL_ONLY and zone[CONF_NAME] not in coord.precool_zones)]
         + [ReturnHomeSensor(coord)]
     )
 

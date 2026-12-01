@@ -73,6 +73,13 @@ CONF_STAGE_SOURCE = "stage_source"            # "equipment" (ecobee / hvac_actio
 STAGE_EQUIPMENT = "equipment"
 STAGE_COMMANDED = "commanded"
 CONF_APPLIANCES_OFF = "appliances_off"        # entity that is "on" while the zone's appliances are off
+
+# ---- v0.8: pre-cool from a comfort schedule and arrivals (absent keys: nothing changes) ----
+CONF_OCCUPANCY = "occupancy"                  # entities meaning "someone is there": person/device_tracker home, else on
+CONF_COMFORT_BLOCKS = "comfort_blocks"        # per zone: [{"schedule": schedule.x, "setpoint": input_number.y}]
+CONF_PRECOOL_TARGET = "precool_target"        # per zone: input_number the model sets to the target (0 = none) when live
+SCHEDULE_REFRESH_MINUTES = 30
+PRECOOL_LOOKAHEAD_HOURS = 72
 # Commanded (IR) cooling: the unit reports nothing back, so effort is inferred from the command.
 # At least this many °F above the setpoint in cool mode = full effort (an inverter runs flat out
 # far from setpoint); within it the inverter is throttling to an unknown level, so those minutes
@@ -177,6 +184,7 @@ FIGTREE_COTTAGE_DEFAULTS = {
     CONF_OPENINGS: [],
     # On only at night while Riley or guests are there; an empty cottage is left with doors open.
     CONF_DOORS_CLOSED: "binary_sensor.cottage_doors_closed",
+    CONF_OCCUPANCY: ["person.riley", "input_boolean.cottage_occupied"],
     CONF_PEOPLE: [
         {"name": "Riley", "person": "person.riley", "tracker": "device_tracker.rileys_iphone", "waze": None},
     ],
@@ -203,6 +211,11 @@ FIGTREE_COTTAGE_DEFAULTS = {
             CONF_APPLIANCES_OFF: "input_boolean.cottage_fridge_freezer_unplugged",
             CONF_SOLAR_PRIOR: {"e": 0.8, "s": 0.6, "w": 0.1, "n": 0.15},
             CONF_ROOMS: [],
+            CONF_COMFORT_BLOCKS: [
+                {"schedule": "schedule.cottage_evening_hours", "setpoint": "input_number.cottage_evening_setpoint"},
+                {"schedule": "schedule.cottage_night_hours", "setpoint": "input_number.cottage_kitchen_night_setpoint"},
+            ],
+            CONF_PRECOOL_TARGET: "input_number.cottage_precool_kitchen",
         },
         {
             CONF_NAME: "Cottage Bedroom",
@@ -215,6 +228,11 @@ FIGTREE_COTTAGE_DEFAULTS = {
             CONF_BOUNDARY: None,
             CONF_SOLAR_PRIOR: {"e": 0.1, "s": 0.6, "w": 0.9, "n": 0.1},
             CONF_ROOMS: [],
+            CONF_COMFORT_BLOCKS: [
+                {"schedule": "schedule.cottage_evening_hours", "setpoint": "input_number.cottage_evening_setpoint"},
+                {"schedule": "schedule.cottage_night_hours", "setpoint": "input_number.cottage_comfort_setpoint"},
+            ],
+            CONF_PRECOOL_TARGET: "input_number.cottage_precool_bedroom",
         },
     ],
 }
