@@ -96,6 +96,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ThermalConfigEntry) -> b
     entry.async_on_unload(entry.add_update_listener(_reload_on_options))
     if not coord.base_load.seeded():
         entry.async_create_background_task(hass, coord.async_seed_base_load(), f"{DOMAIN}_base_load")
+    if not coord.param_history_rebuilt:
+        entry.async_create_background_task(hass, coord.async_rebuild_param_history(),
+                                           f"{DOMAIN}_param_history")
     if coord.backfilled_at is None:
         entry.async_create_background_task(hass, coord.async_backfill(), f"{DOMAIN}_backfill")
     return True

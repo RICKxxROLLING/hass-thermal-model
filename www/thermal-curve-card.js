@@ -2,7 +2,11 @@
    Reads `params` from each zone's thermal_model "Model 1-hour error" sensor.
    Heat mode: heat pump curve (solid), heat pump + aux (dashed), and the net
    rate at a reference indoor temperature after envelope loss (dotted).
-   Cool mode: cooling curve and net rate. Pure SVG, no dependencies. */
+   Cool mode: cooling curve and net rate.
+   Ghost trail: `param_history` snapshots (every 6 h; the first days replayed
+   from recorder history) drawn as thin lines, fading with age, so you can see
+   where each curve started and how it moved. `ghosts: false` turns it off.
+   Pure SVG, no dependencies. */
 (() => {
   const HP = [10, 25, 40, 55, 70];
   const COOL = [65, 75, 85, 95];
@@ -11,7 +15,7 @@
   class ThermalCurveCard extends HTMLElement {
     setConfig(c) {
       if (!c.zones || !c.zones.length) throw new Error("zones required");
-      this._c = { mode: "heat", indoor: c.mode === "cool" ? 74 : 68, height: 260, ...c };
+      this._c = { mode: "heat", indoor: c.mode === "cool" ? 74 : 68, height: 260, ghosts: true, ...c };
       this._sig = "";
     }
     getCardSize() { return 5; }
@@ -20,7 +24,7 @@
     set hass(h) {
       const c = this._c;
       const ids = [...c.zones.map((z) => z.entity), c.outdoor].filter(Boolean);
-      const sig = ids.map((i) => (h.states[i] ? h.states[i].last_updated + JSON.stringify(h.states[i].attributes.params || "") : "")).join("|");
+      const sig = ids.map((i) => (h.states[i] ? h.states[i].last_updated + JSON.stringify(h.states[i].attributes.params || "") + ((h.states[i].attributes.param_history || []).length) : "")).join("|");
       if (sig === this._sig) return;
       this._sig = sig;
       this._render(h);
@@ -50,6 +54,19 @@
       const c = this._c;
       const W = 640, H = c.height, L = 44, R = 12, T = 14, B = 34;
       const lines = [];
+      const ghosts = [];
+      let oldest = null;
+      for (const z of c.zones) {
+        const st0 = h.states[z.entity];
+        const hist = (c.ghosts && st0 && st0.attributes.param_history) || [];
+        const n = hist.length;
+        hist.forEach((snap, i) => {
+          const g = this._series(snap.p || {})[0];
+          const age = n > 1 ? i / (n - 1) : 1;           // 0 oldest → 1 newest
+          ghosts.push({ ...g, color: z.color, op: 0.08 + 0.32 * age, first: i === 0 });
+          if (oldest === null || snap.t < oldest) oldest = snap.t;
+        });
+      }
       for (const z of c.zones) {
         const st = h.states[z.entity];
         const p = st && st.attributes.params;
@@ -58,7 +75,7 @@
       }
       const xs = c.mode === "cool" ? COOL : HP;
       const xMin = xs[0] - 3, xMax = xs[xs.length - 1] + 3;
-      let ys = lines.flatMap((l) => l.ys).filter((v) => Number.isFinite(v));
+      let ys = [...lines, ...ghosts].flatMap((l) => l.ys).filter((v) => Number.isFinite(v));
       if (!ys.length) ys = [0, 1];
       let yMin = Math.min(0, ...ys), yMax = Math.max(0, ...ys);
       const pad = (yMax - yMin) * 0.08 || 1;
@@ -81,13 +98,19 @@
         const dots = l.dash ? "" : pts.map(([x, y]) => `<circle cx="${X(x)}" cy="${Y(y)}" r="3.2" fill="${l.color}"/>`).join("");
         return `<path d="${d}" fill="none" stroke="${l.color}" stroke-width="${l.dash ? 2 : 3}" stroke-dasharray="${l.dash}" opacity="${l.dash ? 0.8 : 1}"/>${dots}`;
       }).join("");
+      const ghostSvg = ghosts.map((l) => {
+        const pts = l.xs.map((x, i) => [x, l.ys[i]]).filter(([, y]) => Number.isFinite(y));
+        const d = pts.map(([x, y], i) => `${i ? "L" : "M"}${X(x).toFixed(1)},${Y(y).toFixed(1)}`).join("");
+        return `<path d="${d}" fill="none" stroke="${l.color}" stroke-width="${l.first ? 1.6 : 1.2}" stroke-dasharray="${l.first ? "1 3" : ""}" opacity="${l.op.toFixed(2)}"/>`;
+      }).join("");
       let now = "";
       const o = c.outdoor && h.states[c.outdoor] ? parseFloat(h.states[c.outdoor].state) : NaN;
       if (Number.isFinite(o) && o >= xMin && o <= xMax) {
         now = `<line x1="${X(o)}" x2="${X(o)}" y1="${T}" y2="${H - B}" stroke="#E8934A" stroke-width="1.5" stroke-dasharray="4 4"/>` +
           `<text x="${X(o) + 4}" y="${T + 10}" class="t" fill="#E8934A">now ${o.toFixed(0)}°</text>`;
       }
-      const legend = c.zones.map((z) => `<span><i style="background:${z.color}"></i>${esc(z.name)}</span>`).join("") +
+      const since = oldest ? new Date(oldest * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : null;
+      const legend = (since ? `<span class="k"><svg width="26" height="8"><line x1="0" x2="26" y1="4" y2="4" stroke="currentColor" stroke-width="1.2" opacity="0.35"/></svg>faded = earlier, since ${esc(since)}</span>` : "") + c.zones.map((z) => `<span><i style="background:${z.color}"></i>${esc(z.name)}</span>`).join("") +
         this._series({}).map((s) => `<span class="k"><svg width="26" height="8"><line x1="0" x2="26" y1="4" y2="4" stroke="currentColor" stroke-width="2" stroke-dasharray="${s.dash}"/></svg>${esc(s.label)}</span>`).join("");
       this.innerHTML = `
         <ha-card header="${esc(c.title || "")}">
@@ -102,7 +125,7 @@
             .lg svg{vertical-align:middle;margin-right:4px}
           </style>
           <div class="w">
-            <svg class="c" viewBox="0 0 ${W} ${H}">${grid}${now}${paths}
+            <svg class="c" viewBox="0 0 ${W} ${H}">${grid}${ghostSvg}${now}${paths}
               <text x="${L}" y="${T - 3}" class="t">°F per hour</text>
               <text x="${W - R}" y="${H - 4}" class="t" text-anchor="end">outdoor temperature</text>
             </svg>

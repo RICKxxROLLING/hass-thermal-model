@@ -317,3 +317,8 @@ AUX_OUTDOOR_WEATHER = "weather.upstairs"
 # Live room priority goes through the schedule script via these helpers (°F, -3..3).
 PRIORITY_OFFSET = "input_number.hvac_{key}_priority_offset"
 PRIORITY_MIN_WRITE_MINUTES = 10     # don't nudge the offset more often than this (except back to 0)
+
+# Ghost trail of the learned capacity curves on the dashboard
+PARAM_SNAPSHOT_HOURS = 6
+PARAM_HISTORY_DAYS = 60
+PARAM_SNAPSHOT_KEYS = ("hp_", "aux", "cool_", "envelope", "gain")

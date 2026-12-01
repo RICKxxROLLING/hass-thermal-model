@@ -44,7 +44,7 @@ from .const import (
 )
 from .const import (
     CONF_CO2, CONF_EXPORT_RATE, CONF_HOUSE_LOAD, CONF_IMPORT_RATE, CONF_POWER, CONF_PV_FORECAST, CONF_ROOMS,
-    COST_EXTRA_LOOKBACK, COST_STEP_MINUTES, COST_TAIL_MINUTES, DEFAULT_IMPORT_RATE, ROOM_LAYOUT,
+    COST_EXTRA_LOOKBACK, COST_STEP_MINUTES, PARAM_HISTORY_DAYS, PARAM_SNAPSHOT_HOURS, PARAM_SNAPSHOT_KEYS, COST_TAIL_MINUTES, DEFAULT_IMPORT_RATE, ROOM_LAYOUT,
     AUX_MAX_OUTDOOR, AUX_OUTDOOR_WEATHER, CONF_AUX_MAX_OUTDOOR, CONF_AUX_OUTDOOR,
     PRIORITY_MIN_WRITE_MINUTES, PRIORITY_OFFSET,
 )
@@ -239,6 +239,10 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_ghi: float | None = None
         self.schedule: dict[str, Any] = {}
         self._cal: dict[str, dict[str, dict[str, Any]]] = {}
+        # Snapshots of the learned curves (heat pump / aux / cooling knots) for the
+        # dashboard's ghost trail: replayed from recorder history once, then live.
+        self.param_history: dict[str, list[dict[str, Any]]] = {z[CONF_NAME]: [] for z in self.zones}
+        self.param_history_rebuilt = False
         self.scorecard = Scorecard(keep=SCORECARD_KEEP,
                                    min_gap=float(self.cfg.get(CONF_SCORECARD_MIN_GAP) or SCORECARD_MIN_GAP),
                                    max_minutes=SCORECARD_MAX_MINUTES)
@@ -275,6 +279,10 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.precool_active = {k: dict(v) for k, v in (data.get("precool_active") or {}).items()
                                if isinstance(v, dict)}
         self.room_layout = data.get("room_layout")
+        for name, snaps in (data.get("param_history") or {}).items():
+            if name in self.param_history:
+                self.param_history[name] = list(snaps)
+        self.param_history_rebuilt = bool(data.get("param_history_rebuilt"))
         if self.room_layout != ROOM_LAYOUT:
             self.reset_room_offsets(None, f"sensor layout {ROOM_LAYOUT}: rooms moved, offsets relearning")
             self.room_layout = ROOM_LAYOUT
@@ -296,6 +304,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "room_toggles": self.room_toggles,
             "room_layout": getattr(self, "room_layout", ROOM_LAYOUT),
             "precool_active": self.precool_active,
+            "param_history": self.param_history,
+            "param_history_rebuilt": self.param_history_rebuilt,
         }
 
     async def async_save(self) -> None:
@@ -423,6 +433,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if err is not None:
                     model.record_rmse(err)
 
+        if learn_tick and not self.backfill_running:
+            self._snapshot_params(time.time())
         new_recovery = self._observe_scorecard(samples, prev)
         self._learn_power(samples)
 
@@ -1577,6 +1589,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "param_std": [round(v, 4) for v in model.param_std()],
                 "forecast": fc is not None,
                 "recovery_correction": self._cal.get(name),
+                "param_history": self.param_history.get(name, []),
             }
             fit_ok = (model.updates >= READY_MIN_UPDATES
                       and model.rmse_1h is not None and model.rmse_1h <= READY_MAX_RMSE)
@@ -1799,10 +1812,64 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._outputs_dirty = True
         return sum(len(v) for v in by_hour.values())
 
-    async def async_backfill(self, days: int = BACKFILL_DAYS) -> dict[str, Any]:
-        """Replay recorder history through the learner."""
+    def _snapshot_params(self, t: float, models: dict[str, ZoneModel] | None = None,
+                         source: str = "live", target: dict[str, list[dict[str, Any]]] | None = None) -> None:
+        """Keep one snapshot of the learned curves every PARAM_SNAPSHOT_HOURS."""
+        hist = self.param_history if target is None else target
+        for name, model in (models or self.models).items():
+            snaps = hist.setdefault(name, [])
+            if snaps and t - snaps[-1]["t"] < PARAM_SNAPSHOT_HOURS * 3600 - 60:
+                continue
+            p = model.named_params()
+            snaps.append({"t": round(t), "src": source,
+                          "p": {k: v for k, v in p.items() if k.startswith(PARAM_SNAPSHOT_KEYS)}})
+            cutoff = t - PARAM_HISTORY_DAYS * 86400
+            hist[name] = [x for x in snaps if x["t"] >= cutoff]
+
+    async def _fetch_history(self, start: datetime, end: datetime) -> dict[str, list[State]]:
         from homeassistant.components.recorder import get_instance, history
 
+        weather_keys = (CONF_OUTDOOR_TEMP, CONF_WIND, CONF_IRRADIANCE)
+        ids: set[str] = {
+            e for e in (*(self.cfg.get(k) for k in weather_keys),
+                        *(self.cfg.get(k + BACKUP_SUFFIX) for k in weather_keys),
+                        self.cfg.get(CONF_DOORS_CLOSED)) if e
+        }
+        for z in self.zones:
+            for key in (CONF_CONTROL_CLIMATE, CONF_EQUIPMENT_CLIMATE, CONF_HISTORY_TEMPERATURE,
+                        CONF_TEMPERATURE, CONF_HUMIDITY, CONF_BOUNDARY, CONF_APPLIANCES_OFF):
+                if z.get(key):
+                    ids.add(z[key])
+        return await get_instance(self.hass).async_add_executor_job(
+            lambda: history.get_significant_states(
+                self.hass, start, end, list(ids), None,
+                include_start_time_state=True, significant_changes_only=False,
+                minimal_response=False, no_attributes=False,
+            )
+        )
+
+    async def async_rebuild_param_history(self, days: int = BACKFILL_DAYS) -> int:
+        """Replay recorder history through fresh copies of the models to recover how
+        the curves moved, snapshotting every few hours. The live models are untouched."""
+        end = dt_util.utcnow()
+        start = end - timedelta(days=days)
+        states = await self._fetch_history(start, end)
+        fresh = {n: ZoneModel(prior=m.prior, forgetting=m.lam, extras=m.extras) for n, m in self.models.items()}
+        rebuilt: dict[str, list[dict[str, Any]]] = {n: [] for n in fresh}
+        await self.hass.async_add_executor_job(
+            lambda: self._replay(states, start, end, models=fresh,
+                                 snap=lambda t: self._snapshot_params(t, fresh, "replayed", rebuilt)))
+        for name, snaps in rebuilt.items():
+            live = [x for x in self.param_history.get(name, []) if x.get("src") == "live"]
+            first_live = live[0]["t"] if live else float("inf")
+            self.param_history[name] = [x for x in snaps if x["t"] < first_live] + live
+        self.param_history_rebuilt = True
+        self._outputs_dirty = True
+        await self.async_save()
+        return sum(len(v) for v in rebuilt.values())
+
+    async def async_backfill(self, days: int = BACKFILL_DAYS) -> dict[str, Any]:
+        """Replay recorder history through the learner."""
         if self.backfill_running:
             return {"status": "already_running"}
         self.backfill_running = True
@@ -1810,24 +1877,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             end = dt_util.utcnow()
             start = end - timedelta(days=days)
-            weather_keys = (CONF_OUTDOOR_TEMP, CONF_WIND, CONF_IRRADIANCE)
-            ids: set[str] = {
-                e for e in (*(self.cfg.get(k) for k in weather_keys),
-                            *(self.cfg.get(k + BACKUP_SUFFIX) for k in weather_keys),
-                            self.cfg.get(CONF_DOORS_CLOSED)) if e
-            }
-            for z in self.zones:
-                for key in (CONF_CONTROL_CLIMATE, CONF_EQUIPMENT_CLIMATE, CONF_HISTORY_TEMPERATURE,
-                            CONF_TEMPERATURE, CONF_HUMIDITY, CONF_BOUNDARY, CONF_APPLIANCES_OFF):
-                    if z.get(key):
-                        ids.add(z[key])
-            states = await get_instance(self.hass).async_add_executor_job(
-                lambda: history.get_significant_states(
-                    self.hass, start, end, list(ids), None,
-                    include_start_time_state=True, significant_changes_only=False,
-                    minimal_response=False, no_attributes=False,
-                )
-            )
+            states = await self._fetch_history(start, end)
             summary = await self.hass.async_add_executor_job(self._replay, states, start, end)
             self.backfilled_at = dt_util.utcnow().isoformat()
             self.backfill_summary = summary
@@ -1839,7 +1889,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._outputs_dirty = True
             await self.async_request_refresh()
 
-    def _replay(self, states: dict[str, list[State]], start: datetime, end: datetime) -> dict[str, Any]:
+    def _replay(self, states: dict[str, list[State]], start: datetime, end: datetime,
+                models: dict[str, ZoneModel] | None = None, snap: Any = None) -> dict[str, Any]:
+        models = models if models is not None else self.models
         lat, lon = self.hass.config.latitude, self.hass.config.longitude
 
         class Series:
@@ -1867,7 +1919,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return v if v is not None or not backup else val(backup, t)
 
         bufs: dict[str, deque[Sample]] = {z[CONF_NAME]: deque(maxlen=BUFFER_MINUTES + 10) for z in self.zones}
-        counts = {z[CONF_NAME]: {"windows": 0, "rejected_before": self.models[z[CONF_NAME]].rejected}
+        counts = {z[CONF_NAME]: {"windows": 0, "rejected_before": models[z[CONF_NAME]].rejected}
                   for z in self.zones}
         t = start.replace(second=0, microsecond=0)
         minute = 0
@@ -1910,7 +1962,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             minute += 1
             if minute % LEARN_EVERY_MINUTES == 0:
                 for name, buf in bufs.items():
-                    model = self.models[name]
+                    model = models[name]
                     w = build_window(list(buf), self.window_minutes)
                     if w is None or w.t_end <= model.last_t:
                         continue  # already learned this stretch
@@ -1921,12 +1973,14 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         err = replay_error(model, list(buf), 60)
                         if err is not None:
                             model.record_rmse(err)
+                if snap is not None:
+                    snap(t.timestamp())
             t += timedelta(minutes=1)
         return {
             name: {
                 "windows_learned": c["windows"],
-                "rejected": self.models[name].rejected - c["rejected_before"],
-                "rmse_1h": round(self.models[name].rmse_1h, 3) if self.models[name].rmse_1h else None,
+                "rejected": models[name].rejected - c["rejected_before"],
+                "rmse_1h": round(models[name].rmse_1h, 3) if models[name].rmse_1h else None,
             }
             for name, c in counts.items()
         } | {"days": round((end - start).total_seconds() / 86400, 1)}

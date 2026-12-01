@@ -185,6 +185,7 @@ SENSORS: tuple[ThermalSensorDescription, ...] = (
             "rejected": z.get("rejected"),
             "samples": z.get("samples"),
             "params": z.get("params"),
+            "param_history": z.get("param_history"),
         },
     ),
 )
@@ -228,7 +229,7 @@ class ThermalSensor(CoordinatorEntity[ThermalCoordinator], SensorEntity):
     _attr_has_entity_name = True
     # Learned parameters change every 5 minutes; keep them out of the recorder.
     _unrecorded_attributes = frozenset({
-        "params", "samples", "path", "path_stage", "outdoor_path", "last", "running", "rooms", "candidates", "power_learned", "baseline", "chosen", "tariff",
+        "params", "param_history", "samples", "path", "path_stage", "outdoor_path", "last", "running", "rooms", "candidates", "power_learned", "baseline", "chosen", "tariff",
     })
     entity_description: ThermalSensorDescription
 
