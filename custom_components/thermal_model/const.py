@@ -175,7 +175,8 @@ FIGTREE_COTTAGE_DEFAULTS = {
     CONF_IRRADIANCE_BACKUP: "sensor.isaintge361_solar_radiation",
     CONF_FORECAST: "weather.forecast_home",
     CONF_OPENINGS: [],
-    CONF_DOORS_CLOSED: "schedule.bedroom_night_hours",
+    # On only at night while Riley or guests are there; an empty cottage is left with doors open.
+    CONF_DOORS_CLOSED: "binary_sensor.cottage_doors_closed",
     CONF_PEOPLE: [
         {"name": "Riley", "person": "person.riley", "tracker": "device_tracker.rileys_iphone", "waze": None},
     ],
