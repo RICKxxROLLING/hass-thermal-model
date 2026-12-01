@@ -3,14 +3,20 @@
 The zone obeys a linear-in-parameters heat balance, written as a rate of
 indoor temperature change (°F per hour):
 
-    dTin/dt = a·(Tout−Tin) + aw·wind·(Tout−Tin) + k·(Tother−Tin) + g·(Tbound−Tin)
+    dTin/dt = a·(Tout−Tin) + aw·wind·(Tout−Tin) + g·(Tbound−Tin)
+            + door·k·(Tother−Tin) + (1−door)·kc·(Tother−Tin)   interior doors open / closed
             + Σ_f s_f·I_f                      solar on facades E/S/W/N
             + hp·Σ_j h_j·φ_j(Tout)             heat pump capacity curve (hat basis)
             + aux·q_aux                        aux strip boost
             + cool·Σ_j c_j·ψ_j(Tout) + cool·r·(RH−50)/10
             + b0 + b1·sin(2πh/24) + b2·cos(2πh/24)   internal gains
+            + ga·appliance                     switchable appliance gain (e.g. a fridge)
 
-hp, aux and cool are the fraction of the window each stage ran. The capacity
+hp, aux and cool are the fraction of the window each stage ran (for IR-only
+units, `cool` is an effort estimate from the commanded setpoint). `door` is the
+fraction of the window the interior doors were open (1.0 when not configured),
+`appliance` the fraction a switchable appliance was running (0.0 when not
+configured), so zones without those inputs fit exactly as before. The capacity
 curves use hat (piecewise-linear) bases over outdoor temperature, so each knot
 only learns when the house actually runs near that outdoor temperature, and a
 knot learned last January keeps its value until next January.
@@ -47,9 +53,14 @@ FEATURES: tuple[str, ...] = (
     "gain",
     "gain_sin",
     "gain_cos",
+    # v0.7: appended so stored models keep their learned values (see load_dict)
+    "coupling_closed",   # (1 − door) · (Tother − Tin)
+    "appliance",         # switchable internal gain
 )
 IDX = {name: i for i, name in enumerate(FEATURES)}
 DIM = len(FEATURES)
+BASE_DIM = IDX["coupling_closed"]          # features every zone uses (the v0.6 layout)
+OPTIONAL_FEATURES = FEATURES[BASE_DIM:]     # only drawn in parameter samples when a zone uses them
 
 # (prior mean, prior std) per feature, °F/hr per unit of the feature.
 DEFAULT_PRIOR: dict[str, tuple[float, float]] = {
@@ -75,11 +86,13 @@ DEFAULT_PRIOR: dict[str, tuple[float, float]] = {
     "gain": (0.2, 0.5),
     "gain_sin": (0.0, 0.3),
     "gain_cos": (0.0, 0.3),
+    "coupling_closed": (0.03, 0.05),
+    "appliance": (0.2, 0.3),
 }
 
 # Physical sign constraints applied after each update.
 _NONNEG = ("envelope", "wind", "coupling", "boundary", "solar_e", "solar_s",
-           "solar_w", "solar_n", "aux")
+           "solar_w", "solar_n", "aux", "coupling_closed", "appliance")
 _MIN_HP = 0.2
 _MAX_COOL = -0.2
 _MAX_SOLAR = 3.0   # °F/h per kW/m²; above this the fit is aliasing time of day
@@ -118,6 +131,8 @@ class Inputs:
     cool: float = 0.0
     rh: float = 50.0
     hour: float = 12.0                # local hour of day
+    door: float = 1.0                 # interior doors open (fraction of the window)
+    appliance: float = 0.0            # switchable appliance running (fraction)
 
 
 def features(tin: float, x: Inputs) -> list[float]:
@@ -126,7 +141,9 @@ def features(tin: float, x: Inputs) -> list[float]:
     f = [0.0] * DIM
     f[IDX["envelope"]] = d_out
     f[IDX["wind"]] = (x.wind / 10.0) * d_out
-    f[IDX["coupling"]] = (x.tother - tin) if x.tother is not None else 0.0
+    d_other = (x.tother - tin) if x.tother is not None else 0.0
+    f[IDX["coupling"]] = x.door * d_other
+    f[IDX["coupling_closed"]] = (1.0 - x.door) * d_other
     f[IDX["boundary"]] = (x.tbound - tin) if x.tbound is not None else 0.0
     for k in ("e", "s", "w", "n"):
         f[IDX[f"solar_{k}"]] = x.solar.get(k, 0.0)
@@ -142,6 +159,7 @@ def features(tin: float, x: Inputs) -> list[float]:
     f[IDX["gain"]] = 1.0
     f[IDX["gain_sin"]] = math.sin(ang)
     f[IDX["gain_cos"]] = math.cos(ang)
+    f[IDX["appliance"]] = x.appliance
     return f
 
 
@@ -174,8 +192,10 @@ class ZoneModel:
         prior: dict[str, tuple[float, float]] | None = None,
         forgetting: float = 0.99983,   # ≈ 3-week memory at 5-minute updates
         noise_std: float = 0.6,        # °F/hr, rate-estimate noise
+        extras: tuple[str, ...] = (),  # optional features this zone actually uses
     ) -> None:
         self.prior = {**DEFAULT_PRIOR, **(prior or {})}
+        self.extras = tuple(extras)
         self.lam = forgetting
         self.theta = [self.prior[n][0] for n in FEATURES]
         self.p_max = [(self.prior[n][1] / noise_std) ** 2 for n in FEATURES]
@@ -193,6 +213,12 @@ class ZoneModel:
         self.last_t = 0.0   # epoch seconds of the newest window learned
 
     # ---------------- learning ----------------
+
+    def _draw(self, rng: random.Random) -> list[float]:
+        """Standard normals for a parameter sample. Unused optional features get none, so a
+        zone without them consumes the random stream exactly as before v0.7."""
+        return [rng.gauss(0, 1) if i < BASE_DIM or FEATURES[i] in self.extras else 0.0
+                for i in range(DIM)]
 
     def rate(self, tin: float, x: Inputs, theta: list[float] | None = None) -> float:
         return _dot(theta or self.theta, features(tin, x))
@@ -304,7 +330,7 @@ class ZoneModel:
         rng = random.Random(seed)
         results: list[float] = []
         for _ in range(draws):
-            z = [rng.gauss(0, 1) for _ in range(DIM)]
+            z = self._draw(rng)
             th = [self.theta[i] + sum(low[i][k] * z[k] for k in range(i + 1)) for i in range(DIM)]
             m = self.time_to(tin, target, x, max_minutes, th)
             results.append(float(m) if m is not None else float("inf"))
@@ -318,7 +344,7 @@ class ZoneModel:
 
     def sample_theta(self, rng: random.Random) -> list[float]:
         low = _cholesky([[v * self.noise_var for v in row] for row in self.P])
-        z = [rng.gauss(0, 1) for _ in range(DIM)]
+        z = self._draw(rng)
         return [self.theta[i] + sum(low[i][k] * z[k] for k in range(i + 1)) for i in range(DIM)]
 
     def param_std(self) -> list[float]:
@@ -345,10 +371,14 @@ class ZoneModel:
         }
 
     def load_dict(self, data: dict[str, Any]) -> None:
-        if data.get("features") != list(FEATURES):
+        stored = data.get("features")
+        if not isinstance(stored, list) or stored != list(FEATURES[:len(stored)]):
             return  # feature layout changed; start from priors
-        self.theta = data["theta"]
-        self.P = data["P"]
+        n = len(stored)
+        # Older layouts are a prefix of this one: keep what was learned and start
+        # the appended features at their priors, uncorrelated with the rest.
+        self.theta = list(data["theta"]) + self.theta[n:]
+        self.P = [list(row) + [0.0] * (DIM - n) for row in data["P"]] + self.P[n:]
         for key in ("noise_var", "updates", "rejected", "weight_sum", "hp_samples",
                     "aux_samples", "cool_samples", "idle_samples", "rmse_1h", "rmse_count", "last_t"):
             if key in data:

@@ -116,6 +116,20 @@ A floor drops back to Smart Recovery automatically when the model's 1-hour error
 scored recoveries in that mode with median error ≤15 min, p90 ≤30 min and 1-hour RMSE ≤1 °F.
 Aux is not a gate.
 
+## Figtree Cottage profile (v0.7.0, shadow)
+The same integration now runs on a second property. Setup asks for a **property profile** first: *Beach* (the original mapping, and what every existing entry is) or *Figtree Cottage* (Nevis). Beach behaves exactly as in v0.6.2: its stored models load with everything they learned, and its predictions are unchanged.
+
+What v0.7 adds, all off unless a profile or option turns it on:
+- **Cooling only** (`cooling_only`): no heat-pump or aux terms, no aux planning, no heating switch or ready sensor.
+- **Commanded (IR) units** (`stage_source: commanded`, per zone): for mini-splits behind a Cielo-style IR bridge, which report only mode and setpoint. In cool mode ≥1 °F above setpoint counts as full effort; at the setpoint the inverter is throttling to an unknown level, so those minutes are left out of learning. Recoveries are timed from the command.
+- **Interior doors** (`doors_closed`): an entity that is on while doors are closed (Figtree: the night schedule). Zone coupling is learned separately for open and closed, and predictions switch at the schedule's next change.
+- **Switchable appliance gain** (`appliances_off`, per zone): e.g. a fridge that's unplugged while the cottage is empty.
+- **Longer learning windows** (`window_minutes`, Figtree 40) for whole-degree sensors, and a 2 °F minimum gap for a scored recovery.
+- **Fixed airport drive** (`airport_drive_minutes`) where Waze can't route: Figtree is SKB + 30 min landing buffer + 45 min ferry and drive.
+- **Weather backups**: each weather input can name a `_backup` entity, used whenever the primary (a Tempest) is missing, unavailable or silent for 15 minutes. Figtree's primaries are the Tempest names (`sensor.weather_station_*`) with the failover / Weather Underground sensors as backups; the model's `weather_sources` attribute shows which is in use.
+
+Figtree's two zones are **Cottage Kitchen** (`climate.cottage_bedroom_kitchen`) and **Cottage Bedroom** (`climate.cottage_bedroom`). Return-home pre-cool and the humidity-limited setback for Figtree come in the next release.
+
 ## Services
 - `thermal_model.predict`: `zone`, `target`, `mode` (heat / heat_aux / cool / off), optional `other_zones_mode` and `max_minutes`. Returns minutes with p10/p90.
 - `thermal_model.backfill`: replays N days of recorder history.
@@ -124,7 +138,7 @@ Aux is not a gate.
 ## Install (HACS)
 1. HACS → ⋮ → Custom repositories → add this repo as an **Integration**.
 2. Install **Thermal Model** and restart Home Assistant.
-3. Settings → Devices & services → Add Integration → **Thermal Model**. The form is pre-filled with the Beach mapping.
+3. Settings → Devices & services → Add Integration → **Thermal Model**, pick the property profile; the forms are pre-filled from it.
 
 ## Development
 ```

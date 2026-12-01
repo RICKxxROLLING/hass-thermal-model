@@ -29,6 +29,9 @@ class Sample:
     hour: float = 12.0
     aux_known: bool = True
     excluded: bool = False   # door/window open, manual hold, etc.
+    door: float = 1.0        # interior doors open (1.0 when not configured)
+    appliance: float = 0.0   # switchable appliance running (0.0 when not configured)
+    active: bool | None = None   # equipment called for (scorecard); None = from the stage
 
 
 @dataclass
@@ -93,6 +96,8 @@ def build_window(
         cool=cool,
         rh=_mean([s.rh for s in win]) or 50.0,
         hour=hour,
+        door=_mean([s.door for s in win]),
+        appliance=_mean([s.appliance for s in win]) or 0.0,
     )
 
     weight = 1.0
@@ -131,6 +136,7 @@ def replay_error(
             solar={k: prev.solar.get(k, 0.0) for k in ("e", "s", "w", "n")},
             hp=prev.hp, aux=prev.aux, cool=prev.cool,
             rh=prev.rh if prev.rh is not None else 50.0, hour=prev.hour,
+            door=prev.door, appliance=prev.appliance,
         )
         tin += model.rate(tin, x) * dt_min / 60.0
     return tin - seg[-1].tin

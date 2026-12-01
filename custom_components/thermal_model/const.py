@@ -1,4 +1,4 @@
-"""Constants and Beach defaults for the Thermal Model integration."""
+"""Constants and per-property profiles (Beach, Figtree Cottage) for the Thermal Model integration."""
 
 from __future__ import annotations
 
@@ -50,6 +50,34 @@ CONF_SOLAR_PRIOR = "solar_prior"              # e/s/w/n relative window weights
 CONF_SCHEDULE_KEY = "schedule_key"            # floor key in the hvac_* schedule helpers
 CONF_POWER = "power"                          # zone HVAC power meter (W or kW)
 CONF_ROOMS = "rooms"                          # [{name, temperature, occupancy, role, sleepers, motion_bedroom}]
+
+# ---- v0.7: profiles and generic options (absent keys keep the Beach behaviour) ----
+CONF_PROFILE = "profile"                      # "beach" (default) / "figtree_cottage"
+PROFILE_BEACH = "beach"
+PROFILE_FIGTREE_COTTAGE = "figtree_cottage"
+CONF_COOLING_ONLY = "cooling_only"            # no heat pump / aux: those terms stay at 0, no heating switch
+CONF_WINDOW_MINUTES = "window_minutes"        # regression window; longer for whole-degree sensors
+CONF_DOORS_CLOSED = "doors_closed"            # entity that is "on" while interior doors are closed
+CONF_AIRPORT_DRIVE_MINUTES = "airport_drive_minutes"   # fixed airport → home minutes (no Waze)
+CONF_SCORECARD_MIN_GAP = "scorecard_min_gap"  # °F a run must start from its setpoint to be scored
+# Weather inputs can name a backup, used whenever the primary (a Tempest) is missing,
+# unavailable or silent for SOURCE_MAX_AGE_MINUTES. Without a backup the primary is used as before.
+BACKUP_SUFFIX = "_backup"
+CONF_OUTDOOR_TEMP_BACKUP = "outdoor_temperature_backup"
+CONF_OUTDOOR_HUMIDITY_BACKUP = "outdoor_humidity_backup"
+CONF_WIND_BACKUP = "wind_speed_backup"
+CONF_IRRADIANCE_BACKUP = "irradiance_backup"
+SOURCE_MAX_AGE_MINUTES = 15
+# Per-zone
+CONF_STAGE_SOURCE = "stage_source"            # "equipment" (ecobee / hvac_action) or "commanded" (IR, e.g. Cielo)
+STAGE_EQUIPMENT = "equipment"
+STAGE_COMMANDED = "commanded"
+CONF_APPLIANCES_OFF = "appliances_off"        # entity that is "on" while the zone's appliances are off
+# Commanded (IR) cooling: the unit reports nothing back, so effort is inferred from the command.
+# At least this many °F above the setpoint in cool mode = full effort (an inverter runs flat out
+# far from setpoint); within it the inverter is throttling to an unknown level, so those minutes
+# are kept out of learning instead of guessed.
+COMMANDED_FULL_GAP = 1.0
 
 BEACH_DEFAULTS = {
     CONF_OUTDOOR_TEMP: "sensor.weather_station_temperature",
@@ -125,11 +153,93 @@ BEACH_DEFAULTS = {
     ],
 }
 
+# Figtree Cottage (Nevis): two 2-ton Cielo-controlled inverter mini-splits on NEVLEC grid power,
+# cooling only. Map from the robot vacuum: right = south. Kitchen/living (~½ of ~1,000 ft²) faces
+# east, south and north, unit on its south wall; Bedroom (~⅓) faces south and west, unit on its
+# north wall by the bathroom. Doors between them are open by day and closed at night.
+FIGTREE_COTTAGE_DEFAULTS = {
+    CONF_PROFILE: PROFILE_FIGTREE_COTTAGE,
+    CONF_COOLING_ONLY: True,
+    CONF_WINDOW_MINUTES: 40,
+    CONF_SCORECARD_MIN_GAP: 2.0,
+    # Primary: the Tempest that's going in (same entity names as Beach's; remap in the options
+    # if it comes up named differently). Until then, and whenever it drops out, the backups
+    # (the failover sensors / Weather Underground stations) are used automatically.
+    CONF_OUTDOOR_TEMP: "sensor.weather_station_temperature",
+    CONF_OUTDOOR_HUMIDITY: "sensor.weather_station_humidity",
+    CONF_WIND: "sensor.weather_station_wind_speed_average",
+    CONF_IRRADIANCE: "sensor.weather_station_irradiance",
+    CONF_OUTDOOR_TEMP_BACKUP: "sensor.outdoor_temperature_failover",
+    CONF_OUTDOOR_HUMIDITY_BACKUP: "sensor.outdoor_humidity_failover",
+    CONF_WIND_BACKUP: "sensor.isaintth45_wind_speed",
+    CONF_IRRADIANCE_BACKUP: "sensor.isaintge361_solar_radiation",
+    CONF_FORECAST: "weather.forecast_home",
+    CONF_OPENINGS: [],
+    CONF_DOORS_CLOSED: "schedule.bedroom_night_hours",
+    CONF_PEOPLE: [
+        {"name": "Riley", "person": "person.riley", "tracker": "device_tracker.rileys_iphone", "waze": None},
+    ],
+    CONF_AIRPORT_DRIVE: None,
+    CONF_AIRPORT_DRIVE_MINUTES: 45,        # + 30 min landing buffer ≈ 75 min landing → walking in
+    CONF_FLIGHT_CALENDARS: [],
+    CONF_AIRPORTS: ["SKB", "TKPK", "ST KITTS", "BASSETERRE"],
+    CONF_LANDING_BUFFER: 30,
+    CONF_HOUSE_LOAD: None,
+    CONF_PV_FORECAST: [],
+    CONF_IMPORT_RATE: "sensor.nevlec_power_rate",
+    CONF_EXPORT_RATE: None,
+    CONF_CO2: None,
+    CONF_ZONES: [
+        {
+            CONF_NAME: "Cottage Kitchen",
+            CONF_SCHEDULE_KEY: "cottage_kitchen",
+            CONF_CONTROL_CLIMATE: "climate.cottage_bedroom_kitchen",
+            CONF_EQUIPMENT_CLIMATE: None,
+            CONF_STAGE_SOURCE: STAGE_COMMANDED,
+            CONF_HUMIDITY: "sensor.cottage_bedroom_kitchen_humidity",
+            CONF_POWER: None,
+            CONF_BOUNDARY: None,
+            CONF_APPLIANCES_OFF: "input_boolean.cottage_fridge_freezer_unplugged",
+            CONF_SOLAR_PRIOR: {"e": 0.8, "s": 0.6, "w": 0.1, "n": 0.15},
+            CONF_ROOMS: [],
+        },
+        {
+            CONF_NAME: "Cottage Bedroom",
+            CONF_SCHEDULE_KEY: "cottage_bedroom",
+            CONF_CONTROL_CLIMATE: "climate.cottage_bedroom",
+            CONF_EQUIPMENT_CLIMATE: None,
+            CONF_STAGE_SOURCE: STAGE_COMMANDED,
+            CONF_HUMIDITY: "sensor.cottage_bedroom_humidity",
+            CONF_POWER: None,
+            CONF_BOUNDARY: None,
+            CONF_SOLAR_PRIOR: {"e": 0.1, "s": 0.6, "w": 0.9, "n": 0.1},
+            CONF_ROOMS: [],
+        },
+    ],
+}
+
+PROFILES = {PROFILE_BEACH: BEACH_DEFAULTS, PROFILE_FIGTREE_COTTAGE: FIGTREE_COTTAGE_DEFAULTS}
+
+
+def profile_defaults(cfg: dict) -> dict:
+    """The defaults for an entry's profile. Entries made before v0.7 have no profile: Beach."""
+    return PROFILES.get(cfg.get(CONF_PROFILE) or PROFILE_BEACH, BEACH_DEFAULTS)
+
+
 # Per-zone thermal-mass priors from the floor plan. Envelope rate ≈ UA/C, so a
 # larger air volume and roof exposure shift the starting guesses.
 ZONE_PRIORS = {
     "Upstairs": {"envelope": (0.045, 0.04), "coupling": (0.10, 0.10), "boundary": (0.0, 0.001)},
     "Downstairs": {"envelope": (0.035, 0.04), "coupling": (0.12, 0.10), "boundary": (0.03, 0.05)},
+    # Single-storey cottage, small air volume per ton: faster envelope, strong open-door
+    # coupling by day, weak through closed doors at night. 2 tons each on ~500 / ~330 ft².
+    "Cottage Kitchen": {"envelope": (0.08, 0.06), "coupling": (0.15, 0.12),
+                        "coupling_closed": (0.03, 0.05), "boundary": (0.0, 0.001),
+                        "cool_75": (-5.0, 3.0), "cool_85": (-4.5, 3.0), "cool_95": (-4.0, 3.0)},
+    "Cottage Bedroom": {"envelope": (0.08, 0.06), "coupling": (0.2, 0.15),
+                        "coupling_closed": (0.04, 0.05), "boundary": (0.0, 0.001),
+                        "cool_75": (-6.0, 3.0), "cool_85": (-5.5, 3.0), "cool_95": (-5.0, 3.0),
+                        "appliance": (0.0, 0.001)},
 }
 
 MODES = ("heat", "heat_aux", "cool", "off")

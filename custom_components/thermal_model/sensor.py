@@ -184,12 +184,16 @@ SENSORS: tuple[ThermalSensorDescription, ...] = (
 )
 
 
+HEATING_ONLY = {"heat_rate"}     # not created for a cooling-only house
+
+
 async def async_setup_entry(
     hass: HomeAssistant, entry, async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     coord: ThermalCoordinator = entry.runtime_data
     async_add_entities(
-        [ThermalSensor(coord, zone[CONF_NAME], desc) for zone in coord.zones for desc in SENSORS]
+        [ThermalSensor(coord, zone[CONF_NAME], desc) for zone in coord.zones for desc in SENSORS
+         if not (coord.cooling_only and desc.key in HEATING_ONLY)]
         + [ReturnHomeSensor(coord)]
     )
 

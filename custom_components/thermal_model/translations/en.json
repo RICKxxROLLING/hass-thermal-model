@@ -2,15 +2,26 @@
   "config": {
     "step": {
       "user": {
+        "title": "Property",
+        "description": "Which property's entity mapping to start from. You can change every entity on the next steps.",
+        "data": {
+          "profile": "Property profile"
+        }
+      },
+      "globals": {
         "title": "Outdoor inputs",
-        "description": "Weather inputs the model learns from. Defaults are the Beach Tempest station.",
+        "description": "Weather inputs the model learns from, pre-filled from the chosen property profile. A backup is used automatically whenever its primary (e.g. a Tempest) is missing, unavailable or silent for 15 minutes.",
         "data": {
           "outdoor_temperature": "Outdoor temperature",
           "outdoor_humidity": "Outdoor humidity",
           "wind_speed": "Wind speed",
           "irradiance": "Solar irradiance (W/m²)",
           "forecast": "Hourly forecast (weather entity)",
-          "openings": "Doors and windows (learning pauses while any is open)"
+          "openings": "Doors and windows (learning pauses while any is open)",
+          "outdoor_temperature_backup": "Backup outdoor temperature (used when the primary is out)",
+          "outdoor_humidity_backup": "Backup outdoor humidity",
+          "wind_speed_backup": "Backup wind speed",
+          "irradiance_backup": "Backup solar irradiance (W/m²)"
         }
       },
       "zone": {
@@ -40,7 +51,11 @@
           "wind_speed": "Wind speed",
           "irradiance": "Solar irradiance (W/m²)",
           "forecast": "Hourly forecast (weather entity)",
-          "openings": "Doors and windows (learning pauses while any is open)"
+          "openings": "Doors and windows (learning pauses while any is open)",
+          "outdoor_temperature_backup": "Backup outdoor temperature (used when the primary is out)",
+          "outdoor_humidity_backup": "Backup outdoor humidity",
+          "wind_speed_backup": "Backup wind speed",
+          "irradiance_backup": "Backup solar irradiance (W/m²)"
         }
       },
       "zone": {
@@ -219,6 +234,14 @@
           "name": "Rooms",
           "description": "Room names, e.g. Living Room. Empty resets every room."
         }
+      }
+    }
+  },
+  "selector": {
+    "profile": {
+      "options": {
+        "beach": "Beach (Corolla, NC)",
+        "figtree_cottage": "Figtree Cottage (Nevis)"
       }
     }
   }
