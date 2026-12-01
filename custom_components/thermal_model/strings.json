@@ -132,6 +132,9 @@
       },
       "grid_kwh_saved": {
         "name": "Grid energy saved by recovery timing"
+      },
+      "precool_start": {
+        "name": "Pre-cool start"
       }
     },
     "binary_sensor": {

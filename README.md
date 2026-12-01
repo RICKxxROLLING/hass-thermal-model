@@ -130,6 +130,29 @@ What v0.7 adds, all off unless a profile or option turns it on:
 
 Figtree's two zones are **Cottage Kitchen** (`climate.cottage_bedroom_kitchen`) and **Cottage Bedroom** (`climate.cottage_bedroom`). Return-home pre-cool and the humidity-limited setback for Figtree come in the next release.
 
+## Pre-cool to a comfort schedule (v0.8.0)
+
+A zone can have **comfort blocks**: a `schedule` entity (when the block applies) and an
+`input_number` (the setpoint). The Figtree Cottage profile has two: evening (16:00–20:00,
+`input_number.cottage_evening_setpoint`) and night (20:00–08:00, the bedroom's
+`input_number.cottage_comfort_setpoint` and the kitchen's `input_number.cottage_kitchen_night_setpoint`).
+Blocks only count while the place is occupied: `person.riley` home or `input_boolean.cottage_occupied` on.
+
+- **Occupied:** the target is the next block's start (72 °F by 16:00, 68 °F by 20:00).
+- **Away with an ETA** (flight, Flightradar24, or the drive home): the block running when the
+  traveller walks in, aimed at the arrival; arriving in a gap, the next block's start.
+- The lead comes from the joint model (p90, self-corrected). Pre-cooling starts at target − lead,
+  only if the room is more than 0.5 °F above the target. Once started it holds until the target
+  time with someone home, or 90 minutes past the target if nobody turns up.
+- **Pre-cool start** sensor per zone: the start time, plus the target, reason, lead and ETA as attributes.
+
+The model never touches the units. While **Model controls cooling** is on and the zone is in control,
+it writes the target to the zone's helper (`input_number.cottage_precool_kitchen` /
+`input_number.cottage_precool_bedroom`, 0 = no request). The house controller acts on it only while
+`binary_sensor.thermal_model_<zone>_model_in_control` is on, so if the model stops reporting the
+controller carries on as before. For IR (Cielo) zones the thermostat check treats any available mode as
+controllable, because those units show `off` between runs.
+
 ## Services
 - `thermal_model.predict`: `zone`, `target`, `mode` (heat / heat_aux / cool / off), optional `other_zones_mode` and `max_minutes`. Returns minutes with p10/p90.
 - `thermal_model.backfill`: replays N days of recorder history.
