@@ -10,6 +10,13 @@
 (() => {
   const HP = [10, 25, 40, 55, 70];
   const COOL = [65, 75, 85, 95];
+  // Blend a #rrggbb colour toward another: t = 0 keeps it, 1 gives the target.
+  const mix = (hex, to, t) => {
+    const a = hex.replace("#", ""), b = to.replace("#", "");
+    if (a.length !== 6 || b.length !== 6) return hex;
+    const ch = (s, i) => parseInt(s.slice(i, i + 2), 16);
+    return "#" + [0, 2, 4].map((i) => Math.round(ch(a, i) + (ch(b, i) - ch(a, i)) * t).toString(16).padStart(2, "0")).join("");
+  };
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
   class ThermalCurveCard extends HTMLElement {
@@ -63,7 +70,9 @@
         hist.forEach((snap, i) => {
           const g = this._series(snap.p || {})[0];
           const age = n > 1 ? i / (n - 1) : 1;           // 0 oldest → 1 newest
-          ghosts.push({ ...g, color: z.color, op: 0.08 + 0.32 * age, first: i === 0 });
+          // Older = darker and more transparent, on a curve so the recent ones stand apart.
+          ghosts.push({ ...g, color: mix(z.color, "#000000", 0.65 * (1 - age)),
+                        op: 0.04 + 0.36 * Math.pow(age, 1.6), first: i === 0 });
           if (oldest === null || snap.t < oldest) oldest = snap.t;
         });
       }
@@ -71,7 +80,7 @@
         const st = h.states[z.entity];
         const p = st && st.attributes.params;
         if (!p) continue;
-        for (const s of this._series(p)) lines.push({ ...s, color: z.color, zone: z.name });
+        for (const s of this._series(p)) lines.push({ ...s, color: s.dash ? z.color : mix(z.color, "#ffffff", 0.25), zone: z.name });
       }
       const xs = c.mode === "cool" ? COOL : HP;
       const xMin = xs[0] - 3, xMax = xs[xs.length - 1] + 3;
@@ -96,12 +105,13 @@
         const pts = l.xs.map((x, i) => [x, l.ys[i]]).filter(([, y]) => Number.isFinite(y));
         const d = pts.map(([x, y], i) => `${i ? "L" : "M"}${X(x).toFixed(1)},${Y(y).toFixed(1)}`).join("");
         const dots = l.dash ? "" : pts.map(([x, y]) => `<circle cx="${X(x)}" cy="${Y(y)}" r="3.2" fill="${l.color}"/>`).join("");
-        return `<path d="${d}" fill="none" stroke="${l.color}" stroke-width="${l.dash ? 2 : 3}" stroke-dasharray="${l.dash}" opacity="${l.dash ? 0.8 : 1}"/>${dots}`;
+        const glow = l.dash ? "" : `<path d="${d}" fill="none" stroke="${l.color}" stroke-width="8" opacity="0.18" stroke-linecap="round" stroke-linejoin="round"/>`;
+        return `${glow}<path d="${d}" fill="none" stroke="${l.color}" stroke-width="${l.dash ? 2 : 3.2}" stroke-dasharray="${l.dash}" opacity="${l.dash ? 0.8 : 1}" stroke-linecap="round" stroke-linejoin="round"/>${dots}`;
       }).join("");
       const ghostSvg = ghosts.map((l) => {
         const pts = l.xs.map((x, i) => [x, l.ys[i]]).filter(([, y]) => Number.isFinite(y));
         const d = pts.map(([x, y], i) => `${i ? "L" : "M"}${X(x).toFixed(1)},${Y(y).toFixed(1)}`).join("");
-        return `<path d="${d}" fill="none" stroke="${l.color}" stroke-width="${l.first ? 1.6 : 1.2}" stroke-dasharray="${l.first ? "1 3" : ""}" opacity="${l.op.toFixed(2)}"/>`;
+        return `<path d="${d}" fill="none" stroke="${l.color}" stroke-width="${l.first ? 1.4 : 1.1}" stroke-dasharray="${l.first ? "1 3" : ""}" opacity="${l.op.toFixed(2)}"/>`;
       }).join("");
       let now = "";
       const o = c.outdoor && h.states[c.outdoor] ? parseFloat(h.states[c.outdoor].state) : NaN;
