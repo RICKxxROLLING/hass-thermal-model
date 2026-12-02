@@ -32,6 +32,7 @@ class Sample:
     door: float = 1.0        # interior doors open (1.0 when not configured)
     appliance: float = 0.0   # switchable appliance running (0.0 when not configured)
     active: bool | None = None   # equipment called for (scorecard); None = from the stage
+    twall: float | None = None   # hidden wall temperature (zones with a wall node)
 
 
 @dataclass
@@ -98,6 +99,7 @@ def build_window(
         hour=hour,
         door=_mean([s.door for s in win]),
         appliance=_mean([s.appliance for s in win]) or 0.0,
+        twall=_mean([s.twall for s in win]),
     )
 
     weight = 1.0
@@ -129,6 +131,7 @@ def replay_error(
     if any(s.excluded or s.tout is None for s in seg):
         return None
     tin = seg[0].tin
+    wall = seg[0].twall
     for prev, cur in zip(seg, seg[1:]):
         dt_min = (cur.t - prev.t) / 60.0
         x = Inputs(
@@ -136,7 +139,9 @@ def replay_error(
             solar={k: prev.solar.get(k, 0.0) for k in ("e", "s", "w", "n")},
             hp=prev.hp, aux=prev.aux, cool=prev.cool,
             rh=prev.rh if prev.rh is not None else 50.0, hour=prev.hour,
-            door=prev.door, appliance=prev.appliance,
+            door=prev.door, appliance=prev.appliance, twall=wall,
         )
-        tin += model.rate(tin, x) * dt_min / 60.0
+        new = tin + model.rate(tin, x) * dt_min / 60.0
+        wall = model.next_wall(wall, tin, prev.tout, dt_min) if hasattr(model, "next_wall") else wall
+        tin = new
     return tin - seg[-1].tin

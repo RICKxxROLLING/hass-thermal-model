@@ -58,6 +58,9 @@ from .const import (
     SCHEDULE_REFRESH_MINUTES,
 )
 from .precool import Target, block_intervals, decide, next_target
+from .const import CONF_WALL
+
+WALL_RESET_GAP_H = 12      # longer than this without a reading: restart the wall at the room temperature
 from .cost import BaseLoad, PowerModel, Tariff, choose_start, price_plan, pv_kw_at
 from .control import (
     ZoneControlInput, in_control, mode_readiness, setback_raise, should_rearm_away, should_release_away,
@@ -65,7 +68,12 @@ from .control import (
 )
 from .eta import Eta, Flight, Person, apply_tracking, flights_from_events, haversine_km, house_eta, normalise_flight
 from .forecast import Forecast, hour_of
+from .model import IDX as _MODEL_IDX
 from .model import Inputs, Setpoint, ZoneModel, joint_simulate, joint_time_to, thermostat_path
+
+
+def model_idx(name: str) -> int:
+    return _MODEL_IDX[name]
 from .calibration import recovery_factor, scale, walk_forward
 from .scorecard import Scorecard, old_linear_minutes
 from .rooms import (
@@ -194,7 +202,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             z.setdefault(CONF_ROOMS, (defaults.get(z[CONF_NAME]) or {}).get(CONF_ROOMS, []))
             z.setdefault(CONF_POWER, (defaults.get(z[CONF_NAME]) or {}).get(CONF_POWER))
             # v0.8: entries made earlier pick up their profile's comfort blocks and pre-cool helper.
-            for key in (CONF_COMFORT_BLOCKS, CONF_PRECOOL_TARGET):
+            for key in (CONF_COMFORT_BLOCKS, CONF_PRECOOL_TARGET, CONF_WALL):
                 z.setdefault(key, (defaults.get(z[CONF_NAME]) or {}).get(key))
         self.cfg.setdefault(CONF_OCCUPANCY, self.defaults.get(CONF_OCCUPANCY))
         self.precool_zones = [z[CONF_NAME] for z in self.zones if z.get(CONF_COMFORT_BLOCKS)]
@@ -222,8 +230,15 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             for face, w in (z.get(CONF_SOLAR_PRIOR) or {}).items():
                 prior[f"solar_{face}"] = (float(w), 0.2 if face == "n" else 1.0)
             extras = tuple(f for f, used in (("coupling_closed", bool(self.cfg.get(CONF_DOORS_CLOSED))),
-                                             ("appliance", bool(z.get(CONF_APPLIANCES_OFF)))) if used)
-            self.models[z[CONF_NAME]] = ZoneModel(prior=prior, extras=extras)
+                                             ("appliance", bool(z.get(CONF_APPLIANCES_OFF))),
+                                             ("mass", bool(z.get(CONF_WALL)))) if used)
+            wall = z.get(CONF_WALL)
+            self.models[z[CONF_NAME]] = ZoneModel(
+                prior=prior, extras=extras,
+                wall=(float(wall["tau_in"]), float(wall["tau_out"])) if wall else None)
+        # v0.9: hidden wall temperature per zone with a wall node, and when it was last stepped
+        self.walls: dict[str, float | None] = {z[CONF_NAME]: None for z in self.zones}
+        self._walls_at: dict[str, float] = {}
         self.buffers: dict[str, deque[Sample]] = {
             z[CONF_NAME]: deque(maxlen=BUFFER_MINUTES + 10) for z in self.zones
         }
@@ -278,6 +293,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.room_toggles = {k: bool(v) for k, v in (data.get("room_toggles") or {}).items()}
         self.precool_active = {k: dict(v) for k, v in (data.get("precool_active") or {}).items()
                                if isinstance(v, dict)}
+        for name, w in (data.get("walls") or {}).items():
+            if name in self.walls and isinstance(w, list) and len(w) == 2:
+                self.walls[name], self._walls_at[name] = float(w[0]), float(w[1])
         self.room_layout = data.get("room_layout")
         for name, snaps in (data.get("param_history") or {}).items():
             if name in self.param_history:
@@ -304,6 +322,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "room_toggles": self.room_toggles,
             "room_layout": getattr(self, "room_layout", ROOM_LAYOUT),
             "precool_active": self.precool_active,
+            "walls": {n: [w, self._walls_at[n]] for n, w in self.walls.items()
+                      if w is not None and n in self._walls_at},
             "param_history": self.param_history,
             "param_history_rebuilt": self.param_history_rebuilt,
         }
@@ -314,7 +334,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def reset_zone(self, name: str) -> None:
         old = self.models[name]
-        self.models[name] = ZoneModel(prior=old.prior, forgetting=old.lam, extras=old.extras)
+        self.models[name] = ZoneModel(prior=old.prior, forgetting=old.lam, extras=old.extras, wall=old.wall)
         self._outputs_dirty = True
 
     # ---------------- sampling ----------------
@@ -337,6 +357,18 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     return v
         return None
 
+    @staticmethod
+    def _step_wall(model: ZoneModel, wall: float | None, at: float | None, t: float,
+                   tin: float | None, tout: float | None) -> tuple[float | None, float | None]:
+        """Advance a zone's hidden wall temperature to time t. Returns (wall, stepped-at)."""
+        if model.wall is None:
+            return None, None
+        if tin is None or tout is None:
+            return wall, at
+        if wall is None or at is None or t - at > WALL_RESET_GAP_H * 3600 or t < at:
+            return tin, t
+        return model.next_wall(wall, tin, tout, (t - at) / 60.0), t
+
     def _sample_now(self) -> dict[str, Sample]:
         now = dt_util.utcnow()
         local = dt_util.as_local(now)
@@ -356,6 +388,11 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         out: dict[str, Sample] = {}
         for z in self.zones:
             name = z[CONF_NAME]
+            w, at = self._step_wall(self.models[name], self.walls.get(name), self._walls_at.get(name),
+                                    now.timestamp(), tins[name], tout)
+            self.walls[name] = w
+            if at is not None:
+                self._walls_at[name] = at
             hp, aux, cool, aux_known, active, known = zone_stage(
                 z, self._state(z.get(CONF_EQUIPMENT_CLIMATE)), self._state(z.get(CONF_CONTROL_CLIMATE)),
                 tins[name], self.cooling_only,
@@ -369,7 +406,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 rh=self._value(z.get(CONF_HUMIDITY)), hour=hour, aux_known=aux_known,
                 excluded=opened or not known,
                 door=door, appliance=self._appliance(self._state(z.get(CONF_APPLIANCES_OFF))),
-                active=active,
+                active=active, twall=w,
             )
         return out
 
@@ -1152,7 +1189,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             tout=s.tout if s.tout is not None else 60.0, wind=s.wind, tother=s.tother,
             tbound=s.tbound, solar=dict(s.solar), hp=s.hp, aux=s.aux, cool=s.cool,
             rh=s.rh if s.rh is not None else 50.0, hour=s.hour,
-            door=s.door, appliance=s.appliance,
+            door=s.door, appliance=s.appliance, twall=s.twall,
         )
         for k, v in override.items():
             setattr(x, k, v)
@@ -1221,7 +1258,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     tout=tout, wind=wind, tother=s.tother, tbound=s.tbound, solar=solar,
                     hp=st.get("hp", s.hp), aux=st.get("aux", s.aux), cool=st.get("cool", s.cool),
                     rh=s.rh if s.rh is not None else 50.0, hour=hour,
-                    door=door, appliance=s.appliance,
+                    door=door, appliance=s.appliance, twall=s.twall,
                 )
             return out
 
@@ -1628,6 +1665,10 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
             off = self._inputs_from_sample(s, hp=0.0, aux=0.0, cool=0.0)
             zo["free_float"] = model.free_float(off)
+            if model.wall is not None:
+                zo["wall_temp"] = self.walls.get(name)
+                zo["wall"] = {"tau_in_h": model.wall[0], "tau_out_h": model.wall[1],
+                              "heat_soak_per_h": round(model.theta[model_idx("mass")], 3)}
             zo["temp_in_60"] = temp_60.get(name)
             if not self.cooling_only:
                 zo["heat_rate"] = model.rate(s.tin, self._inputs_from_sample(s, hp=1.0, aux=0.0, cool=0.0))
@@ -1878,7 +1919,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         end = dt_util.utcnow()
         start = end - timedelta(days=days)
         states = await self._fetch_history(start, end)
-        fresh = {n: ZoneModel(prior=m.prior, forgetting=m.lam, extras=m.extras) for n, m in self.models.items()}
+        fresh = {n: ZoneModel(prior=m.prior, forgetting=m.lam, extras=m.extras, wall=m.wall)
+                 for n, m in self.models.items()}
         rebuilt: dict[str, list[dict[str, Any]]] = {n: [] for n in fresh}
         await self.hass.async_add_executor_job(
             lambda: self._replay(states, start, end, models=fresh,
@@ -1943,6 +1985,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return v if v is not None or not backup else val(backup, t)
 
         bufs: dict[str, deque[Sample]] = {z[CONF_NAME]: deque(maxlen=BUFFER_MINUTES + 10) for z in self.zones}
+        rwall: dict[str, tuple[float | None, float | None]] = {z[CONF_NAME]: (None, None) for z in self.zones}
         counts = {z[CONF_NAME]: {"windows": 0, "rejected_before": models[z[CONF_NAME]].rejected}
                   for z in self.zones}
         t = start.replace(second=0, microsecond=0)
@@ -1974,6 +2017,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     tins[name], self.cooling_only,
                 )
                 others = [v for n, v in tins.items() if n != name and v is not None]
+                rwall[name] = self._step_wall(models[name], *rwall[name], t.timestamp(), tins[name], tout)
                 bufs[name].append(Sample(
                     t=t.timestamp(), tin=tins[name], tout=tout, wind=wind,
                     tother=sum(others) / len(others) if others else None,
@@ -1981,7 +2025,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     hp=hp, aux=aux, cool=cool, rh=val(z.get(CONF_HUMIDITY), t),
                     hour=hour, aux_known=aux_known, excluded=not known,
                     door=door, appliance=self._appliance(get(z.get(CONF_APPLIANCES_OFF), t)),
-                    active=active,
+                    active=active, twall=rwall[name][0],
                 ))
             minute += 1
             if minute % LEARN_EVERY_MINUTES == 0:

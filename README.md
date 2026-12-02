@@ -153,6 +153,21 @@ it writes the target to the zone's helper (`input_number.cottage_precool_kitchen
 controller carries on as before. For IR (Cielo) zones the thermostat check treats any available mode as
 controllable, because those units show `off` between runs.
 
+## Heat soak from heavy walls (v0.9.0)
+
+A zone can have a hidden **wall node** (`wall: {tau_in, tau_out}` in hours). The wall-surface
+temperature isn't measured: it lags the room with `tau_in` and the outdoors with `tau_out`, stepped
+every minute from the room's own readings, and in predictions from the simulated room. The model
+learns one extra term, `mass · (Twall − Tin)`, so it can explain what thick masonry does: a fast
+pull-down when the AC starts, a slow tail as the walls give back heat, and a quick rebound once it
+stops.
+
+The Figtree Cottage profile turns it on for both rooms (11–12 in stone/concrete; `tau_in` 8 h,
+`tau_out` 30 h). On 2026-12-02 Kitchen data (a 90-minute cool-down and the rebound after, 14 hours
+simulated from 4 AM) the wall node cut the error from 0.38 °F to 0.14 °F. New per-zone sensor:
+**Wall temperature (estimated)**, with the time constants and the learned heat soak as attributes.
+Zones without a wall node (Beach) are unchanged.
+
 ## Services
 - `thermal_model.predict`: `zone`, `target`, `mode` (heat / heat_aux / cool / off), optional `other_zones_mode` and `max_minutes`. Returns minutes with p10/p90.
 - `thermal_model.backfill`: replays N days of recorder history.

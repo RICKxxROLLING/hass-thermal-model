@@ -11,6 +11,13 @@ indoor temperature change (°F per hour):
             + cool·Σ_j c_j·ψ_j(Tout) + cool·r·(RH−50)/10
             + b0 + b1·sin(2πh/24) + b2·cos(2πh/24)   internal gains
             + ga·appliance                     switchable appliance gain (e.g. a fridge)
+            + m·(Twall−Tin)                    heat soak from heavy walls (v0.9)
+
+Twall is a hidden wall-surface temperature for zones with thick masonry. It is
+not measured: it lags the room with time constant tau_in and the outdoors with
+tau_out (hours), stepped minute by minute from the room's own history, and in
+predictions from the simulated room temperature. That gives the fast pull-down,
+slow tail and quick rebound after the AC stops that a single air node can't.
 
 hp, aux and cool are the fraction of the window each stage ran (for IR-only
 units, `cool` is an effort estimate from the commanded setpoint). `door` is the
@@ -56,6 +63,8 @@ FEATURES: tuple[str, ...] = (
     # v0.7: appended so stored models keep their learned values (see load_dict)
     "coupling_closed",   # (1 − door) · (Tother − Tin)
     "appliance",         # switchable internal gain
+    # v0.9: appended for the same reason
+    "mass",              # Twall − Tin, heat soak from the walls
 )
 IDX = {name: i for i, name in enumerate(FEATURES)}
 DIM = len(FEATURES)
@@ -88,11 +97,12 @@ DEFAULT_PRIOR: dict[str, tuple[float, float]] = {
     "gain_cos": (0.0, 0.3),
     "coupling_closed": (0.03, 0.05),
     "appliance": (0.2, 0.3),
+    "mass": (0.0, 0.5),
 }
 
 # Physical sign constraints applied after each update.
 _NONNEG = ("envelope", "wind", "coupling", "boundary", "solar_e", "solar_s",
-           "solar_w", "solar_n", "aux", "coupling_closed", "appliance")
+           "solar_w", "solar_n", "aux", "coupling_closed", "appliance", "mass")
 _MIN_HP = 0.2
 _MAX_COOL = -0.2
 _MAX_SOLAR = 3.0   # °F/h per kW/m²; above this the fit is aliasing time of day
@@ -133,6 +143,15 @@ class Inputs:
     hour: float = 12.0                # local hour of day
     door: float = 1.0                 # interior doors open (fraction of the window)
     appliance: float = 0.0            # switchable appliance running (fraction)
+    twall: float | None = None        # hidden wall-surface temperature (zones with a wall node)
+
+
+def wall_step(twall: float, tin: float, tout: float, tau_in: float, tau_out: float,
+              minutes: float = 1.0) -> float:
+    """Advance the wall temperature by `minutes` with room and outdoor held."""
+    a, b = 1.0 / tau_in, 1.0 / tau_out          # per hour
+    eq = (a * tin + b * tout) / (a + b)
+    return eq + (twall - eq) * math.exp(-(a + b) * minutes / 60.0)
 
 
 def features(tin: float, x: Inputs) -> list[float]:
@@ -160,6 +179,7 @@ def features(tin: float, x: Inputs) -> list[float]:
     f[IDX["gain_sin"]] = math.sin(ang)
     f[IDX["gain_cos"]] = math.cos(ang)
     f[IDX["appliance"]] = x.appliance
+    f[IDX["mass"]] = (x.twall - tin) if x.twall is not None else 0.0
     return f
 
 
@@ -193,9 +213,11 @@ class ZoneModel:
         forgetting: float = 0.99983,   # ≈ 3-week memory at 5-minute updates
         noise_std: float = 0.6,        # °F/hr, rate-estimate noise
         extras: tuple[str, ...] = (),  # optional features this zone actually uses
+        wall: tuple[float, float] | None = None,   # (tau_in, tau_out) hours for a wall node
     ) -> None:
         self.prior = {**DEFAULT_PRIOR, **(prior or {})}
         self.extras = tuple(extras)
+        self.wall = tuple(wall) if wall else None
         self.lam = forgetting
         self.theta = [self.prior[n][0] for n in FEATURES]
         self.p_max = [(self.prior[n][1] / noise_std) ** 2 for n in FEATURES]
@@ -285,12 +307,30 @@ class ZoneModel:
 
     # ---------------- prediction ----------------
 
+    def next_wall(self, twall: float | None, tin: float, tout: float, minutes: float = 1.0) -> float | None:
+        if twall is None or self.wall is None:
+            return twall
+        return wall_step(twall, tin, tout, self.wall[0], self.wall[1], minutes)
+
+    def wall_equilibrium(self, tin: float, tout: float) -> float | None:
+        if self.wall is None:
+            return None
+        a, b = 1.0 / self.wall[0], 1.0 / self.wall[1]
+        return (a * tin + b * tout) / (a + b)
+
     def free_float(self, x: Inputs) -> float | None:
         """Temperature the zone settles at with HVAC off and inputs held."""
         off = Inputs(**{**x.__dict__, "hp": 0.0, "aux": 0.0, "cool": 0.0})
+
+        def at(tin: float) -> Inputs:
+            if off.twall is None or self.wall is None:
+                return off
+            # In equilibrium the wall settles too, and its temperature is linear in tin.
+            return Inputs(**{**off.__dict__, "twall": self.wall_equilibrium(tin, off.tout)})
+
         # rate is linear in tin: rate = c0 + c1·tin. Solve rate = 0.
-        r0 = self.rate(0.0, off)
-        r1 = self.rate(1.0, off) - r0
+        r0 = self.rate(0.0, at(0.0))
+        r1 = self.rate(1.0, at(1.0)) - r0
         if r1 >= -1e-6:
             return None
         t = -r0 / r1
@@ -302,9 +342,12 @@ class ZoneModel:
         return t
 
     def simulate(self, tin: float, x: Inputs, minutes: int, theta: list[float] | None = None) -> float:
-        t = tin
+        t, w = tin, x.twall
         for _ in range(minutes):
-            t += self.rate(t, x, theta) / 60.0
+            xw = x if w is None else Inputs(**{**x.__dict__, "twall": w})
+            new = t + self.rate(t, xw, theta) / 60.0
+            w = self.next_wall(w, t, x.tout)
+            t = new
         return t
 
     def time_to(
@@ -313,9 +356,12 @@ class ZoneModel:
     ) -> int | None:
         """Minutes until tin crosses target with inputs held, or None if never."""
         rising = target > tin
-        t = tin
+        t, w = tin, x.twall
         for m in range(1, max_minutes + 1):
-            t += self.rate(t, x, theta) / 60.0
+            xw = x if w is None else Inputs(**{**x.__dict__, "twall": w})
+            new = t + self.rate(t, xw, theta) / 60.0
+            w = self.next_wall(w, t, x.tout)
+            t = new
             if (rising and t >= target) or (not rising and t <= target):
                 return m
         return None
@@ -419,6 +465,17 @@ def _with_other(models: dict[str, ZoneModel], temps: dict[str, float], z: str, x
     return Inputs(**{**x.__dict__, "tother": sum(others) / len(others)})
 
 
+def _with_wall(walls: dict[str, float | None], z: str, x: Inputs) -> Inputs:
+    """Inputs carry the wall temperature at the start of the run; after that the
+    simulation's own wall state takes over."""
+    if z not in walls:
+        walls[z] = x.twall
+        return x
+    if walls[z] is None:
+        return x
+    return Inputs(**{**x.__dict__, "twall": walls[z]})
+
+
 def joint_simulate(
     models: dict[str, ZoneModel],
     tins: dict[str, float],
@@ -437,15 +494,17 @@ def joint_simulate(
     hit: int | None = None
     rising = None
     cache: dict = {"_refresh": refresh}
+    walls: dict[str, float | None] = {}
     if stop is not None:
         rising = stop[1] > temps[stop[0]]
     for m in range(1, minutes + 1):
         xs = _inputs_at(inputs, m - 1, cache)
         new = {}
         for z, model in models.items():
-            x = _with_other(models, temps, z, xs[z])
+            x = _with_wall(walls, z, _with_other(models, temps, z, xs[z]))
             th = thetas.get(z) if thetas else None
             new[z] = temps[z] + model.rate(temps[z], x, th) / 60.0
+            walls[z] = model.next_wall(x.twall, temps[z], x.tout)
         temps = new
         if stop is not None and hit is None:
             t = temps[stop[0]]
@@ -519,6 +578,7 @@ def thermostat_path(
     calls: dict[str, list[str | None]] = {z: [] for z in models}
     minute_temps: dict[str, list[float]] = {z: [] for z in models}
     cache: dict = {"_refresh": refresh}
+    walls: dict[str, float | None] = {}
     for m in range(1, minutes + 1):
         xs = _inputs_at(inputs, m - 1, cache)
         new = {}
@@ -544,7 +604,7 @@ def thermostat_path(
                     elif hi is not None and t >= hi + hysteresis:
                         call = "cool"
             calling[z] = call
-            x = _with_other(models, temps, z, xs[z])
+            x = _with_wall(walls, z, _with_other(models, temps, z, xs[z]))
             x = Inputs(**{**x.__dict__,
                           "hp": 1.0 if call == "heat" else 0.0,
                           "aux": 1.0 if call == "heat" and sp is not None and sp.aux else 0.0,
@@ -552,6 +612,7 @@ def thermostat_path(
             if call:
                 runtime[z][call] += 1
             new[z] = t + model.rate(t, x) / 60.0
+            walls[z] = model.next_wall(x.twall, t, x.tout)
             if record_calls:
                 calls[z].append(call)
                 minute_temps[z].append(new[z])

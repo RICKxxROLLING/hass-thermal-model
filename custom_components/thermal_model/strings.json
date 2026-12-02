@@ -135,6 +135,9 @@
       },
       "precool_start": {
         "name": "Pre-cool start"
+      },
+      "wall_temperature": {
+        "name": "Wall temperature (estimated)"
       }
     },
     "binary_sensor": {
