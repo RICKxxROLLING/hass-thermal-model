@@ -56,3 +56,19 @@ def test_return_release_and_rearm():
     assert not should_rearm_away(eta, eta + 60, someone_home=False, away=False)
     assert should_rearm_away(eta, eta + RETURN_GRACE_MINUTES * 60 + 1, someone_home=False, away=False)
     assert not should_rearm_away(eta, eta + 99999, someone_home=True, away=False)
+
+
+def test_setback_raise_only_when_away_live_and_never_deeper():
+    from custom_components.thermal_model.control import setback_raise
+    zi = zone
+    away = zi(direction="heat", away=True)
+    assert setback_raise(away, True, False, 64.3, 60.0) == 4.5          # pull 60 up toward comfort
+    assert setback_raise(away, True, False, 58.0, 60.0) == 0.0          # never deeper than the limit
+    assert setback_raise(away, True, True, 64.0, 60.0) == 0.0           # someone home
+    assert setback_raise(away, False, False, 64.0, 60.0) == 0.0         # not in control
+    assert setback_raise(zi(direction="heat", away=False), True, False, 64.0, 60.0) == 0.0
+    assert setback_raise(zi(direction="heat", away=True, live_heat=False), True, False, 64.0, 60.0) == 0.0
+    cool = zi(direction="cool", away=True, live_cool=True)
+    assert setback_raise(cool, True, False, 75.0, 78.0) == -3.0         # lower the away cool setpoint
+    assert setback_raise(cool, True, False, 80.0, 78.0) == 0.0
+    assert setback_raise(zi(direction=None, away=True), True, False, 64.0, 60.0) == 0.0

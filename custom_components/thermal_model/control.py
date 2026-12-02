@@ -126,3 +126,30 @@ def should_rearm_away(released_eta: float | None, now: float, someone_home: bool
     if released_eta is None or someone_home or away:
         return False
     return now > released_eta + RETURN_GRACE_MINUTES * 60
+
+
+SETBACK_RAISE_MAX = 18.0
+
+
+def setback_raise(z: ZoneControlInput, ok: bool, someone_home: bool, setback: float | None,
+                  limit: float | None) -> float:
+    """Live dynamic setback: how far to pull the away setpoint toward comfort.
+
+    Signed, as `input_number.hvac_<floor>_setback_raise` holds it: positive raises
+    the away heat setpoint, negative lowers the away cool setpoint. The away limits
+    themselves (60/78) are never written: the schedule script adds this on top of
+    them only while the floor's Model in control sensor is on, so any dropout
+    falls straight back to the plain limits. Never deeper than the limit.
+    """
+    if not (ok and z.away and not someone_home and not z.manual and not z.hold):
+        return 0.0
+    if setback is None or limit is None or z.direction not in ("heat", "cool"):
+        return 0.0
+    if (z.direction == "heat" and not z.live_heat) or (z.direction == "cool" and not z.live_cool):
+        return 0.0
+    if z.direction == "heat":
+        r = max(0.0, setback - limit)
+    else:
+        r = min(0.0, setback - limit)
+    r = max(-SETBACK_RAISE_MAX, min(SETBACK_RAISE_MAX, r))
+    return round(r * 2) / 2

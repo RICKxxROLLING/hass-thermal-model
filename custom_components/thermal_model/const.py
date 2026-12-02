@@ -322,3 +322,6 @@ PRIORITY_MIN_WRITE_MINUTES = 10     # don't nudge the offset more often than thi
 PARAM_SNAPSHOT_HOURS = 6
 PARAM_HISTORY_DAYS = 60
 PARAM_SNAPSHOT_KEYS = ("hp_", "aux", "cool_", "envelope", "gain")
+
+# Live dynamic setback (v0.8.2): signed °F the schedule script adds to the away setpoint
+SETBACK_RAISE = "input_number.hvac_{key}_setback_raise"

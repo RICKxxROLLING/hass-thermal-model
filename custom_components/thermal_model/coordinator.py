@@ -44,7 +44,7 @@ from .const import (
 )
 from .const import (
     CONF_CO2, CONF_EXPORT_RATE, CONF_HOUSE_LOAD, CONF_IMPORT_RATE, CONF_POWER, CONF_PV_FORECAST, CONF_ROOMS,
-    COST_EXTRA_LOOKBACK, COST_STEP_MINUTES, PARAM_HISTORY_DAYS, PARAM_SNAPSHOT_HOURS, PARAM_SNAPSHOT_KEYS, COST_TAIL_MINUTES, DEFAULT_IMPORT_RATE, ROOM_LAYOUT,
+    COST_EXTRA_LOOKBACK, COST_STEP_MINUTES, SETBACK_RAISE, PARAM_HISTORY_DAYS, PARAM_SNAPSHOT_HOURS, PARAM_SNAPSHOT_KEYS, COST_TAIL_MINUTES, DEFAULT_IMPORT_RATE, ROOM_LAYOUT,
     AUX_MAX_OUTDOOR, AUX_OUTDOOR_WEATHER, CONF_AUX_MAX_OUTDOOR, CONF_AUX_OUTDOOR,
     PRIORITY_MIN_WRITE_MINUTES, PRIORITY_OFFSET,
 )
@@ -60,7 +60,7 @@ from .const import (
 from .precool import Target, block_intervals, decide, next_target
 from .cost import BaseLoad, PowerModel, Tariff, choose_start, price_plan, pv_kw_at
 from .control import (
-    ZoneControlInput, in_control, mode_readiness, should_rearm_away, should_release_away,
+    ZoneControlInput, in_control, mode_readiness, setback_raise, should_rearm_away, should_release_away,
     should_start_recovery,
 )
 from .eta import Eta, Flight, Person, apply_tracking, flights_from_events, haversine_km, house_eta, normalise_flight
@@ -750,6 +750,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 elif away and name in self.released_away:
                     self.released_away.pop(name, None)     # something else put away back on
                 await self._apply_priority_offset(z, zi, ok, zo, control)
+                await self._apply_setback_raise(z, zi, ok, someone_home, zo, control)
             except HomeAssistantError as err:
                 _LOGGER.warning("thermal_model control action failed for %s: %s", name, err)
                 control["error"] = str(err)
@@ -789,6 +790,29 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._offset_written[eid] = time.monotonic()
         self._log("priority_offset", z[CONF_NAME], f"{current:+.1f}° → {want:+.1f}° "
                   f"({(zo.get('priority') or {}).get('regime')})")
+
+    async def _apply_setback_raise(self, z: dict[str, Any], zi: ZoneControlInput, ok: bool,
+                                   someone_home: bool, zo: dict[str, Any], control: dict[str, Any]) -> None:
+        """Live dynamic setback: keep an empty house only as far from comfort as it can
+        recover in the time the nearest person needs to get home (see control.setback_raise)."""
+        eid = SETBACK_RAISE.format(key=self._schedule_key(z))
+        st = self._state(eid)
+        if st is None:
+            return                              # helper not set up (e.g. Figtree): nothing to do
+        current = _num(st.state) or 0.0
+        ret = zo.get("return") or {}
+        want = setback_raise(zi, ok, someone_home, ret.get("setback"), ret.get("setback_limit"))
+        control["setback_raise"] = want
+        if abs(want - current) < 0.25:
+            return
+        last = self._offset_written.get(eid, 0.0)
+        if want != 0.0 and time.monotonic() - last < PRIORITY_MIN_WRITE_MINUTES * 60:
+            return
+        await self.hass.services.async_call("input_number", "set_value", {"entity_id": eid, "value": want})
+        self._offset_written[eid] = time.monotonic()
+        self._log("setback", z[CONF_NAME], f"{current:+.1f}° → {want:+.1f}° "
+                  f"(setback {ret.get('setback')} vs limit {ret.get('setback_limit')}, "
+                  f"{ret.get('who')} in {ret.get('notice_minutes')} min)")
 
     # ---------------- room priority (Phase 3.5, shadow) ----------------
 
