@@ -213,8 +213,14 @@ async def test_figtree_shadow_cooling_only(hass: HomeAssistant, freezer) -> None
     hass.states.async_set("sensor.weather_station_temperature", "88.4")
     freezer.tick(timedelta(minutes=20))
     assert coord._weather("outdoor_temperature") == 85.0
-    assert coord.models["Cottage Kitchen"].extras == ("coupling_closed", "appliance")
-    assert coord.models["Cottage Bedroom"].extras == ("coupling_closed",)
+    assert coord.models["Cottage Kitchen"].extras == ("coupling_closed", "appliance", "mass")
+    assert coord.models["Cottage Bedroom"].extras == ("coupling_closed", "mass")
+    # v0.9: each cottage zone carries a hidden wall temperature, started at the room temperature
+    assert coord.models["Cottage Bedroom"].wall == (8.0, 30.0)
+    assert coord.walls["Cottage Bedroom"] is not None
+    wt = hass.states.get("sensor.thermal_model_cottage_bedroom_wall_temperature_estimated")
+    assert wt is not None, sorted(e for e in hass.states.async_entity_ids() if "wall" in e)
+    assert wt.attributes["tau_in_h"] == 8.0
     assert coord.window_minutes == 40
     # Empty cottage: doors count as open, and a helper (not a schedule) has no next change.
     assert coord.cfg["doors_closed"] == "binary_sensor.cottage_doors_closed"

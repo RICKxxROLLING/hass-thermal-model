@@ -55,6 +55,10 @@ CONF_ROOMS = "rooms"                          # [{name, temperature, occupancy, 
 CONF_PROFILE = "profile"                      # "beach" (default) / "figtree_cottage"
 PROFILE_BEACH = "beach"
 PROFILE_FIGTREE_COTTAGE = "figtree_cottage"
+# 11–12 in stone/concrete walls. Fitted on 2026-12-02 Kitchen data (cool-down and rebound,
+# 14 h free run): a wall node cut the simulation error from 0.38 to 0.14 °F; any tau_in of
+# 6–16 h fit about equally, tau_out ≥ 20 h; heat soak ≈ 0.27 /h.
+COTTAGE_WALL = {"tau_in": 8.0, "tau_out": 30.0}
 CONF_COOLING_ONLY = "cooling_only"            # no heat pump / aux: those terms stay at 0, no heating switch
 CONF_WINDOW_MINUTES = "window_minutes"        # regression window; longer for whole-degree sensors
 CONF_DOORS_CLOSED = "doors_closed"            # entity that is "on" while interior doors are closed
@@ -72,6 +76,7 @@ SOURCE_MAX_AGE_MINUTES = 15
 CONF_STAGE_SOURCE = "stage_source"            # "equipment" (ecobee / hvac_action) or "commanded" (IR, e.g. Cielo)
 STAGE_EQUIPMENT = "equipment"
 STAGE_COMMANDED = "commanded"
+CONF_WALL = "wall"                            # per zone: {"tau_in": h, "tau_out": h} hidden wall node (v0.9)
 CONF_APPLIANCES_OFF = "appliances_off"        # entity that is "on" while the zone's appliances are off
 
 # ---- v0.8: pre-cool from a comfort schedule and arrivals (absent keys: nothing changes) ----
@@ -210,6 +215,7 @@ FIGTREE_COTTAGE_DEFAULTS = {
             CONF_BOUNDARY: None,
             CONF_APPLIANCES_OFF: "input_boolean.cottage_fridge_freezer_unplugged",
             CONF_SOLAR_PRIOR: {"e": 0.8, "s": 0.6, "w": 0.1, "n": 0.15},
+            CONF_WALL: dict(COTTAGE_WALL),
             CONF_ROOMS: [],
             CONF_COMFORT_BLOCKS: [
                 {"schedule": "schedule.cottage_evening_hours", "setpoint": "input_number.cottage_evening_setpoint"},
@@ -227,6 +233,7 @@ FIGTREE_COTTAGE_DEFAULTS = {
             CONF_POWER: None,
             CONF_BOUNDARY: None,
             CONF_SOLAR_PRIOR: {"e": 0.1, "s": 0.6, "w": 0.9, "n": 0.1},
+            CONF_WALL: dict(COTTAGE_WALL),
             CONF_ROOMS: [],
             CONF_COMFORT_BLOCKS: [
                 {"schedule": "schedule.cottage_evening_hours", "setpoint": "input_number.cottage_evening_setpoint"},
@@ -254,11 +261,12 @@ ZONE_PRIORS = {
     # coupling by day, weak through closed doors at night. 2 tons each on ~500 / ~330 ft².
     "Cottage Kitchen": {"envelope": (0.08, 0.06), "coupling": (0.15, 0.12),
                         "coupling_closed": (0.03, 0.05), "boundary": (0.0, 0.001),
-                        "cool_75": (-5.0, 3.0), "cool_85": (-4.5, 3.0), "cool_95": (-4.0, 3.0)},
+                        "cool_75": (-5.0, 3.0), "cool_85": (-4.5, 3.0), "cool_95": (-4.0, 3.0),
+                        "mass": (0.27, 0.25)},
     "Cottage Bedroom": {"envelope": (0.08, 0.06), "coupling": (0.2, 0.15),
                         "coupling_closed": (0.04, 0.05), "boundary": (0.0, 0.001),
                         "cool_75": (-6.0, 3.0), "cool_85": (-5.5, 3.0), "cool_95": (-5.0, 3.0),
-                        "appliance": (0.0, 0.001)},
+                        "appliance": (0.0, 0.001), "mass": (0.27, 0.25)},
 }
 
 MODES = ("heat", "heat_aux", "cool", "off")
