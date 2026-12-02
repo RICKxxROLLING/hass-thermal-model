@@ -168,6 +168,17 @@ simulated from 4 AM) the wall node cut the error from 0.38 °F to 0.14 °F. New 
 **Wall temperature (estimated)**, with the time constants and the learned heat soak as attributes.
 Zones without a wall node (Beach) are unchanged.
 
+## Room reading vs the unit's thermostat (v0.9.1)
+
+IR-controlled units regulate on their own return-air sensor, high on the wall, while the room reading
+comes from the bridge (e.g. a Cielo) lower down, so "set 68" can hold the room a couple of degrees either
+side. For commanded zones the integration learns that offset from holds: cool mode, setpoint unchanged for
+an hour, room reading flat for 45 minutes and within 3 °F of the setpoint (further off is a capacity limit,
+not an offset). The median plateau minus the setpoint is one observation, averaged slowly and faded in over
+the first three. It is used wherever the model needs where the room actually settles: judging cooling effort
+from the command, recovery targets and the scorecard. A backfill learns it from history too. New sensor
+**Room vs unit thermostat offset** (positive = room settles warmer than the setpoint).
+
 ## Services
 - `thermal_model.predict`: `zone`, `target`, `mode` (heat / heat_aux / cool / off), optional `other_zones_mode` and `max_minutes`. Returns minutes with p10/p90.
 - `thermal_model.backfill`: replays N days of recorder history.

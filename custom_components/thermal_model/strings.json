@@ -138,6 +138,9 @@
       },
       "wall_temperature": {
         "name": "Wall temperature (estimated)"
+      },
+      "setpoint_offset": {
+        "name": "Room vs unit thermostat offset"
       }
     },
     "binary_sensor": {
