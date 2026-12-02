@@ -59,6 +59,7 @@ from .const import (
 )
 from .precool import Target, block_intervals, decide, next_target
 from .const import CONF_WALL
+from .setpoint_offset import OffsetLearner
 
 WALL_RESET_GAP_H = 12      # longer than this without a reading: restart the wall at the room temperature
 from .cost import BaseLoad, PowerModel, Tariff, choose_start, price_plan, pv_kw_at
@@ -121,7 +122,8 @@ def stage_from_states(equip: State | None, control: State | None) -> tuple[float
     return 0.0, 0.0, 0.0, True
 
 
-def commanded_stage(control: State | None, tin: float | None) -> tuple[float, bool, bool]:
+def commanded_stage(control: State | None, tin: float | None,
+                    offset: float = 0.0) -> tuple[float, bool, bool]:
     """(cool effort, equipment active, effort known) for an IR-controlled unit.
 
     The unit (e.g. via a Cielo bridge) reports only what it was told: mode and
@@ -129,6 +131,10 @@ def commanded_stage(control: State | None, tin: float | None) -> tuple[float, bo
     inverter runs flat out; at or just around the setpoint it throttles to an
     unknown level, so those minutes are marked unknown and kept out of learning.
     Below the setpoint, or off / fan only, it isn't cooling.
+
+    `offset` is the learned gap between the room reading and the unit's own
+    thermostat (room plateau ≈ setpoint + offset), so the comparison is made
+    against where the room actually settles.
     """
     if control is None or control.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
         return 0.0, False, False
@@ -140,6 +146,7 @@ def commanded_stage(control: State | None, tin: float | None) -> tuple[float, bo
     sp = _num(control.attributes.get("temperature"))
     if sp is None or tin is None:
         return 0.0, False, False
+    sp += offset
     if tin >= sp + COMMANDED_FULL_GAP:
         return 1.0, True, True
     if tin <= sp - COMMANDED_FULL_GAP:
@@ -148,14 +155,14 @@ def commanded_stage(control: State | None, tin: float | None) -> tuple[float, bo
 
 
 def zone_stage(z: dict[str, Any], equip: State | None, control: State | None, tin: float | None,
-               cooling_only: bool) -> tuple[float, float, float, bool, bool | None, bool]:
+               cooling_only: bool, offset: float = 0.0) -> tuple[float, float, float, bool, bool | None, bool]:
     """(hp, aux, cool, aux_known, active, effort_known) for one zone.
 
     `active` is None for equipment-reporting zones: the scorecard then reads the
     stage itself, exactly as before v0.7.
     """
     if z.get(CONF_STAGE_SOURCE) == STAGE_COMMANDED:
-        cool, active, known = commanded_stage(control, tin)
+        cool, active, known = commanded_stage(control, tin, offset)
         return 0.0, 0.0, cool, True, active, known
     hp, aux, cool, aux_known = stage_from_states(equip, control)
     if cooling_only:
@@ -238,6 +245,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 wall=(float(wall["tau_in"]), float(wall["tau_out"])) if wall else None)
         # v0.9: hidden wall temperature per zone with a wall node, and when it was last stepped
         self.walls: dict[str, float | None] = {z[CONF_NAME]: None for z in self.zones}
+        # v0.9.1: room reading vs the unit's own thermostat, learned from holds (IR-controlled zones)
+        self.sp_offsets: dict[str, OffsetLearner] = {
+            z[CONF_NAME]: OffsetLearner() for z in self.zones if z.get(CONF_STAGE_SOURCE) == STAGE_COMMANDED}
         self._walls_at: dict[str, float] = {}
         self.buffers: dict[str, deque[Sample]] = {
             z[CONF_NAME]: deque(maxlen=BUFFER_MINUTES + 10) for z in self.zones
@@ -293,6 +303,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.room_toggles = {k: bool(v) for k, v in (data.get("room_toggles") or {}).items()}
         self.precool_active = {k: dict(v) for k, v in (data.get("precool_active") or {}).items()
                                if isinstance(v, dict)}
+        for name, od in (data.get("sp_offsets") or {}).items():
+            if name in self.sp_offsets:
+                self.sp_offsets[name].load_dict(od)
         for name, w in (data.get("walls") or {}).items():
             if name in self.walls and isinstance(w, list) and len(w) == 2:
                 self.walls[name], self._walls_at[name] = float(w[0]), float(w[1])
@@ -322,6 +335,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "room_toggles": self.room_toggles,
             "room_layout": getattr(self, "room_layout", ROOM_LAYOUT),
             "precool_active": self.precool_active,
+            "sp_offsets": {n: o.to_dict() for n, o in self.sp_offsets.items()},
             "walls": {n: [w, self._walls_at[n]] for n, w in self.walls.items()
                       if w is not None and n in self._walls_at},
             "param_history": self.param_history,
@@ -369,6 +383,16 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return tin, t
         return model.next_wall(wall, tin, tout, (t - at) / 60.0), t
 
+    def _offset(self, name: str, ctl: State | None, tin: float | None, t: float,
+                learners: dict[str, OffsetLearner] | None = None) -> float:
+        """Feed the zone's offset learner and return the offset to use now."""
+        learner = (learners if learners is not None else self.sp_offsets).get(name)
+        if learner is None:
+            return 0.0
+        if ctl is not None and ctl.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            learner.observe(t, ctl.state, _num(ctl.attributes.get("temperature")), tin)
+        return learner.value
+
     def _sample_now(self) -> dict[str, Sample]:
         now = dt_util.utcnow()
         local = dt_util.as_local(now)
@@ -393,9 +417,10 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.walls[name] = w
             if at is not None:
                 self._walls_at[name] = at
+            ctl = self._state(z.get(CONF_CONTROL_CLIMATE))
             hp, aux, cool, aux_known, active, known = zone_stage(
-                z, self._state(z.get(CONF_EQUIPMENT_CLIMATE)), self._state(z.get(CONF_CONTROL_CLIMATE)),
-                tins[name], self.cooling_only,
+                z, self._state(z.get(CONF_EQUIPMENT_CLIMATE)), ctl,
+                tins[name], self.cooling_only, self._offset(name, ctl, tins[name], now.timestamp()),
             )
             others = [v for n, v in tins.items() if n != name and v is not None]
             out[name] = Sample(
@@ -1206,7 +1231,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if mode == "heat":
             return "heat", _num(st.attributes.get("temperature"))
         if mode == "cool":
-            return "cool", _num(st.attributes.get("temperature"))
+            sp = _num(st.attributes.get("temperature"))
+            off = self.sp_offsets.get(z[CONF_NAME])
+            return "cool", (sp + off.value) if (sp is not None and off is not None) else sp
         if mode == "heat_cool":
             lo = _num(st.attributes.get("target_temp_low"))
             hi = _num(st.attributes.get("target_temp_high"))
@@ -1665,6 +1692,11 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
             off = self._inputs_from_sample(s, hp=0.0, aux=0.0, cool=0.0)
             zo["free_float"] = model.free_float(off)
+            if name in self.sp_offsets:
+                lr = self.sp_offsets[name]
+                zo["sp_offset"] = round(lr.value, 2)
+                zo["sp_offset_info"] = {"learned": round(lr.offset, 2), "holds_seen": lr.count,
+                                        "last_hold": round(lr.last_obs, 2) if lr.last_obs is not None else None}
             if model.wall is not None:
                 zo["wall_temp"] = self.walls.get(name)
                 zo["wall"] = {"tau_in_h": model.wall[0], "tau_out_h": model.wall[1],
@@ -1986,6 +2018,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         bufs: dict[str, deque[Sample]] = {z[CONF_NAME]: deque(maxlen=BUFFER_MINUTES + 10) for z in self.zones}
         rwall: dict[str, tuple[float | None, float | None]] = {z[CONF_NAME]: (None, None) for z in self.zones}
+        roff = {n: OffsetLearner() for n in self.sp_offsets}
         counts = {z[CONF_NAME]: {"windows": 0, "rejected_before": models[z[CONF_NAME]].rejected}
                   for z in self.zones}
         t = start.replace(second=0, microsecond=0)
@@ -2012,9 +2045,10 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             door = self._door(get(self.cfg.get(CONF_DOORS_CLOSED), t))
             for z in self.zones:
                 name = z[CONF_NAME]
+                rctl = get(z.get(CONF_CONTROL_CLIMATE), t)
                 hp, aux, cool, aux_known, active, known = zone_stage(
-                    z, get(z.get(CONF_EQUIPMENT_CLIMATE), t), get(z.get(CONF_CONTROL_CLIMATE), t),
-                    tins[name], self.cooling_only,
+                    z, get(z.get(CONF_EQUIPMENT_CLIMATE), t), rctl,
+                    tins[name], self.cooling_only, self._offset(name, rctl, tins[name], t.timestamp(), roff),
                 )
                 others = [v for n, v in tins.items() if n != name and v is not None]
                 rwall[name] = self._step_wall(models[name], *rwall[name], t.timestamp(), tins[name], tout)
@@ -2044,6 +2078,11 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if snap is not None:
                     snap(t.timestamp())
             t += timedelta(minutes=1)
+        if models is self.models:
+            # History saw more holds than the live learner: take what it learned.
+            for name, lr in roff.items():
+                if lr.count > self.sp_offsets[name].count:
+                    self.sp_offsets[name] = lr
         return {
             name: {
                 "windows_learned": c["windows"],

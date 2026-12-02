@@ -169,6 +169,13 @@ SENSORS: tuple[ThermalSensorDescription, ...] = (
         },
     ),
     ThermalSensorDescription(
+        key="setpoint_offset", translation_key="setpoint_offset",
+        native_unit_of_measurement="°F", state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=1,
+        value=lambda z: z.get("sp_offset"),
+        attrs=lambda z: z.get("sp_offset_info") or {},
+    ),
+    ThermalSensorDescription(
         key="wall_temperature", translation_key="wall_temperature",
         device_class=SensorDeviceClass.TEMPERATURE,
         native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
@@ -202,6 +209,7 @@ SENSORS: tuple[ThermalSensorDescription, ...] = (
 HEATING_ONLY = {"heat_rate"}     # not created for a cooling-only house
 PRECOOL_ONLY = {"precool_start"}  # only for zones with comfort blocks
 WALL_ONLY = {"wall_temperature"}  # only for zones with a wall node
+OFFSET_ONLY = {"setpoint_offset"}  # only for IR-controlled (commanded) zones
 
 
 async def async_setup_entry(
@@ -212,7 +220,8 @@ async def async_setup_entry(
         [ThermalSensor(coord, zone[CONF_NAME], desc) for zone in coord.zones for desc in SENSORS
          if not (coord.cooling_only and desc.key in HEATING_ONLY)
          and not (desc.key in PRECOOL_ONLY and zone[CONF_NAME] not in coord.precool_zones)
-         and not (desc.key in WALL_ONLY and coord.models[zone[CONF_NAME]].wall is None)]
+         and not (desc.key in WALL_ONLY and coord.models[zone[CONF_NAME]].wall is None)
+         and not (desc.key in OFFSET_ONLY and zone[CONF_NAME] not in coord.sp_offsets)]
         + [ReturnHomeSensor(coord)]
     )
 
