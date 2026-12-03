@@ -190,6 +190,29 @@ recalibration once the first reading on the new scale arrives (see `sensor_recal
 the wall estimate and the learned offset stay consistent. **Auto-calibrate room sensor** switch per
 zone (on by default).
 
+## Measured geometry and heat sources (v0.10.0)
+
+A zone can carry a `geometry` block measured from LiDAR scans (floor area, volume,
+exterior wall, roof, and glass per facing split into open and shaded) and a
+`heat_sources` list. Beach has both, from the 2026-12-03 scans.
+
+- **Solar starting values** come from the measured glass: shaded glass (under a covered
+  deck or porch) counts as 0.3 of open glass, corner windows are split between their two
+  faces, scaled so Beach Upstairs east keeps 1.2. A zone with geometry ignores `solar_prior`.
+- **Heat sources** feed the model's `appliance` input in kW: a power sensor in W, an on/off
+  entity with a nominal `kw`, or a numeric signal with hysteresis (`on_above` / `off_below`).
+  Beach Downstairs: the laundry combo and Riley's River 3 (both metered). Beach Upstairs: the
+  gas range, detected from the kitchen air monitor's NOx index (on above 10, off below 4,
+  nominal 3 kW), so history replays see it too.
+- **Effective heat capacity** and **Envelope heat loss (UA)** diagnostic sensors. With metered
+  sources the learned °F/h per kW is 1 / heat capacity, and envelope × capacity is UA; until
+  that has been learned (or for a zone with only nominal sources) they show the geometry
+  estimate, with the learned and geometry values side by side in the attributes.
+- An untouched feature that a zone turns on starts at the zone's current prior (this covers
+  the heat-source term on stored models). Learned values are kept.
+- Config entry 1.2: the Beach workshop room ("Basement") is boundary-only (comfort weight 0,
+  freeze guard kept); its sensor stays the Downstairs boundary.
+
 ## Services
 - `thermal_model.predict`: `zone`, `target`, `mode` (heat / heat_aux / cool / off), optional `other_zones_mode` and `max_minutes`. Returns minutes with p10/p90.
 - `thermal_model.backfill`: replays N days of recorder history.

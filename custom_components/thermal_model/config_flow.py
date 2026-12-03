@@ -73,6 +73,7 @@ class ThermalModelConfigFlow(ConfigFlow, domain=DOMAIN):
     """Pick a property profile, then confirm its entities; each zone gets its own step."""
 
     VERSION = 1
+    MINOR_VERSION = 2   # v0.10: Beach workshop room boundary-only (see __init__.migrate_zones)
 
     def __init__(self) -> None:
         self._data: dict[str, Any] = {}

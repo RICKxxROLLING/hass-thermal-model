@@ -141,6 +141,12 @@
       },
       "setpoint_offset": {
         "name": "Room vs unit thermostat offset"
+      },
+      "heat_capacity": {
+        "name": "Effective heat capacity"
+      },
+      "envelope_ua": {
+        "name": "Envelope heat loss (UA)"
       }
     },
     "binary_sensor": {

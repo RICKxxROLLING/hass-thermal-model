@@ -63,6 +63,20 @@ COTTAGE_WALL = {"tau_in": 8.0, "tau_out": 30.0}
 # starting point"). Light mass that follows the room within a couple of hours and sits inside
 # the insulation, so it barely feels the outdoors. The heat soak itself is learned.
 BEACH_WALL = {"tau_in": 2.0, "tau_out": 30.0}
+# Beach LiDAR geometry (2026-12-03, docs/beach-room-geometry.md). Glass per facing is
+# [open, shaded]; shaded = under the covered deck/porch. Downstairs includes the basement
+# landing, entry and elevator lobby (open to the stairwell) but not the workshop, which is
+# behind a door and is the zone's boundary.
+BEACH_GEOMETRY_UPSTAIRS = {
+    "floor_m2": 102.9, "volume_m3": 337.4, "exterior_wall_m2": 135.0, "roof_m2": 103.0,
+    "glass_m2": {"e": [18.5, 0.0], "ne": [0.9, 0.0], "se": [0.9, 0.0], "s": [0.95, 0.75],
+                 "w": [10.23, 4.17], "n": [1.4, 0.0]},
+}
+BEACH_GEOMETRY_DOWNSTAIRS = {
+    "floor_m2": 102.9, "volume_m3": 255.2, "exterior_wall_m2": 104.0, "roof_m2": 0.0,
+    "glass_m2": {"e": [0.0, 7.9], "ne": [0.0, 0.8], "se": [0.0, 0.8], "s": [1.17, 0.83],
+                 "w": [5.4, 0.0], "n": [1.6, 0.3]},
+}
 CONF_COOLING_ONLY = "cooling_only"            # no heat pump / aux: those terms stay at 0, no heating switch
 CONF_WINDOW_MINUTES = "window_minutes"        # regression window; longer for whole-degree sensors
 CONF_DOORS_CLOSED = "doors_closed"            # entity that is "on" while interior doors are closed
@@ -82,6 +96,9 @@ STAGE_EQUIPMENT = "equipment"
 STAGE_COMMANDED = "commanded"
 CONF_WALL = "wall"                            # per zone: {"tau_in": h, "tau_out": h} hidden wall node (v0.9)
 CONF_APPLIANCES_OFF = "appliances_off"        # entity that is "on" while the zone's appliances are off
+# ---- v0.10: measured geometry and metered heat sources (absent keys: nothing changes) ----
+CONF_GEOMETRY = "geometry"                    # per zone: measured areas/volume (see geometry.py)
+CONF_HEAT_SOURCES = "heat_sources"            # per zone: [{entity, name, kw?, on_above?, off_below?}] (see heat_sources.py)
 
 # ---- v0.8: pre-cool from a comfort schedule and arrivals (absent keys: nothing changes) ----
 CONF_CALIBRATION = "calibration_number"       # per zone: room sensor's offset entity (Cielo), auto-calibrated (v0.9.5)
@@ -135,9 +152,16 @@ BEACH_DEFAULTS = {
             CONF_HUMIDITY: "sensor.upstairs_humidity",
             CONF_POWER: "sensor.hvac_upstairs_power",
             CONF_BOUNDARY: None,
-            # 3rd floor: heavy east glazing, vaulted 9→14 ft, roof exposure
+            # 3rd floor: heavy east glazing, vaulted 9→14 ft, roof exposure. v0.10: the solar
+            # starting values come from the measured glass in CONF_GEOMETRY (LiDAR, 2026-12-03).
             CONF_SOLAR_PRIOR: {"e": 1.2, "s": 0.6, "w": 0.6, "n": 0.15},
             CONF_WALL: dict(BEACH_WALL),
+            CONF_GEOMETRY: dict(BEACH_GEOMETRY_UPSTAIRS),
+            CONF_HEAT_SOURCES: [
+                # Gas range: no meter; the kitchen air monitor's NOx index jumps with combustion.
+                {"entity": "sensor.home_air_quality_nox_index", "name": "Gas range",
+                 "kw": 3.0, "on_above": 10, "off_below": 4},
+            ],
             CONF_ROOMS: [
                 {"name": "Thermostat (landing)", "temperature": "sensor.upstairs_temperature",
                  "occupancy": "binary_sensor.upstairs_occupancy", "role": "thermostat"},
@@ -160,6 +184,14 @@ BEACH_DEFAULTS = {
             CONF_BOUNDARY: "sensor.basement_temperature_2",
             CONF_WALL: dict(BEACH_WALL),
             CONF_SOLAR_PRIOR: {"e": 0.8, "s": 0.4, "w": 0.4, "n": 0.15},
+            CONF_GEOMETRY: dict(BEACH_GEOMETRY_DOWNSTAIRS),
+            CONF_HEAT_SOURCES: [
+                # Ventless heat-pump washer/dryer: nearly all its draw ends up as heat, and the
+                # laundry has a return but no supply, so it goes straight into this zone.
+                {"entity": "sensor.laundry_all_in_one_power", "name": "Laundry combo"},
+                # Riley's PC and desk, all on the River 3 in his room.
+                {"entity": "sensor.riley_s_room_river_3_output_power", "name": "Riley PC (River 3)"},
+            ],
             CONF_ROOMS: [
                 {"name": "Thermostat (hall)", "temperature": "sensor.downstairs_temperature",
                  "occupancy": "binary_sensor.downstairs_occupancy", "role": "thermostat"},
@@ -171,7 +203,7 @@ BEACH_DEFAULTS = {
                  "occupancy": "binary_sensor.riley_bedroom_occupancy", "sleepers": ["Riley"]},
                 {"name": "Basement", "temperature": "sensor.basement_temperature",
                  "occupancy": "binary_sensor.basement_occupancy",
-                 "weight_scale": 0.1, "freeze_below": 45},
+                 "weight_scale": 0.0, "freeze_below": 45},   # v0.10: workshop = boundary only; freeze guard kept
             ],
         },
     ],
