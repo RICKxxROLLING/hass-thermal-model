@@ -51,3 +51,22 @@ reset_room_offsets:
       selector:
         text:
           multiple: true
+sensor_recalibrated:
+  fields:
+    zone:
+      required: true
+      example: Cottage Bedroom
+      selector:
+        text:
+    delta:
+      required: true
+      example: -2
+      selector:
+        number:
+          min: -10
+          max: 10
+          step: 0.5
+          unit_of_measurement: "°F"
+    at:
+      selector:
+        datetime:

@@ -246,6 +246,24 @@
           "description": "Room names, e.g. Living Room. Empty resets every room."
         }
       }
+    },
+    "sensor_recalibrated": {
+      "name": "Room sensor recalibrated",
+      "description": "The zone's room sensor was recalibrated: readings before the time given were off. Shifts history replays, the wall estimate, the room-vs-unit offset and any recovery being scored onto the new scale.",
+      "fields": {
+        "zone": {
+          "name": "Zone",
+          "description": "Zone name, e.g. Cottage Bedroom."
+        },
+        "delta": {
+          "name": "Change",
+          "description": "New reading minus old reading for the same air, e.g. -2 after removing a +2 calibration."
+        },
+        "at": {
+          "name": "Changed at",
+          "description": "When the first recalibrated reading arrived. Defaults to now."
+        }
+      }
     }
   },
   "selector": {

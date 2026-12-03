@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import voluptuous as vol
 
+from homeassistant.util import dt as dt_util
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
@@ -32,6 +34,11 @@ BACKFILL_SCHEMA = vol.Schema({
     vol.Optional("days", default=BACKFILL_DAYS): vol.All(vol.Coerce(int), vol.Range(min=1, max=30)),
 })
 RESET_SCHEMA = vol.Schema({vol.Required("zone"): cv.string})
+RECAL_SCHEMA = vol.Schema({
+    vol.Required("zone"): cv.string,
+    vol.Required("delta"): vol.All(vol.Coerce(float), vol.Range(min=-10, max=10)),
+    vol.Optional("at"): cv.datetime,
+})
 ROOMS_SCHEMA = vol.Schema({vol.Optional("rooms"): vol.All(cv.ensure_list, [cv.string])})
 
 
@@ -73,6 +80,21 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     hass.services.async_register(DOMAIN, "backfill", backfill, BACKFILL_SCHEMA,
                                  supports_response=SupportsResponse.OPTIONAL)
     hass.services.async_register(DOMAIN, "reset_zone", reset, RESET_SCHEMA)
+
+    async def recalibrated(call: ServiceCall) -> ServiceResponse:
+        coord = _coordinator(hass)
+        zone = call.data["zone"]
+        if zone not in coord.models:
+            raise ServiceValidationError(f"Unknown zone {zone}")
+        at = call.data.get("at")
+        ts = dt_util.as_utc(at).timestamp() if at is not None else dt_util.utcnow().timestamp()
+        res = coord.sensor_recalibrated(zone, call.data["delta"], ts)
+        await coord.async_save()
+        await coord.async_request_refresh()
+        return res
+
+    hass.services.async_register(DOMAIN, "sensor_recalibrated", recalibrated, RECAL_SCHEMA,
+                                 supports_response=SupportsResponse.OPTIONAL)
 
     async def reset_rooms(call: ServiceCall) -> ServiceResponse:
         coord = _coordinator(hass)

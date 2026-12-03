@@ -273,3 +273,30 @@ async def test_figtree_door_flip_from_schedule(hass: HomeAssistant) -> None:
     flip = coord._door_flip()
     assert flip is not None and flip[1] == 0.0 and flip[0] >= 0
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_figtree_sensor_recalibrated(hass: HomeAssistant, freezer) -> None:
+    """A Cielo calibration removed: history, buffer, wall and offset move to the new scale."""
+    set_figtree_states(hass)
+    entry = MockConfigEntry(domain=DOMAIN, data=FIGTREE_COTTAGE_DEFAULTS, unique_id=DOMAIN)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    coord = entry.runtime_data
+    await coord.async_refresh()
+    name = "Cottage Bedroom"
+    before = [s.tin for s in coord.buffers[name]]
+    wall = coord.walls[name]
+    coord.sp_offsets[name].offset, coord.sp_offsets[name].count = 1.5, 8
+    freezer.tick(120)
+    at = dt_util.utcnow().timestamp()
+    res = await hass.services.async_call(DOMAIN, "sensor_recalibrated",
+                                         {"zone": name, "delta": -2}, blocking=True, return_response=True)
+    assert res["samples_moved"] == len(before) > 0
+    assert [s.tin for s in coord.buffers[name]][:len(before)] == [t - 2 for t in before]
+    assert coord.walls[name] == pytest.approx(wall - 2, abs=0.1)   # one refresh step since
+    assert coord.sp_offsets[name].offset == pytest.approx(-0.5)
+    assert coord._corrected(name, at - 60, 80.0) == 78.0      # history before: shifted
+    assert coord._corrected(name, at + 60, 80.0) == 80.0      # readings after: as they are
+    assert coord._corrected("Cottage Kitchen", at - 60, 80.0) == 80.0
+    assert await hass.config_entries.async_unload(entry.entry_id)
