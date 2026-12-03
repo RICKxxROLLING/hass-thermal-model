@@ -38,3 +38,23 @@ def test_late_pickup_window_and_far_stop():
     sc.observe("Dn", 0, 62.0, True, False, "heat", 66.0, False, None)
     sc.observe("Dn", 600, 64.5, False, False, "heat", 66.0, True, None)
     assert "Dn" in sc.active
+
+
+def test_switched_off_on_reaching_target_counts():
+    # Figtree 2026-12-03 16:30: Kitchen cooled 81 -> 77; the script set mode off
+    # in the same instant the reading hit 77, so the scorecard never saw cool at 77.
+    sc = Scorecard()
+    sc.observe("Kitchen", 0, 81.0, True, False, "cool", 77.0, False, None)
+    sc.fill_new_prediction("Kitchen", 30, 40)
+    sc.observe("Kitchen", 10 * 60, 80.0, True, False, "cool", 77.0, True, None)
+    sc.observe("Kitchen", 26 * 60, 77.0, False, False, "off", None, True, None)
+    st = sc.stats("Kitchen")
+    assert st["recoveries"] == 1 and st["last"][0]["actual"] == 26.0
+
+
+def test_switched_off_far_from_target_still_aborts():
+    # A power cut or a person switching off early is not a finished recovery.
+    sc = Scorecard()
+    sc.observe("Bed", 0, 80.0, True, False, "cool", 76.0, False, None)
+    sc.observe("Bed", 20 * 60, 78.0, False, False, "off", None, True, None)
+    assert "Bed" not in sc.active and sc.stats("Bed")["recoveries"] == 0
