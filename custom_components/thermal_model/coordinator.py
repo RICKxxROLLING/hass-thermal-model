@@ -868,15 +868,20 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         mode_live = ((mode == "heat" and zi.live_heat) or (mode == "cool" and zi.live_cool)
                      or (mode == "heat_cool" and zi.live_heat and zi.live_cool))
         want = 0.0
-        if ok and mode_live and not zi.manual and not zi.hold:
+        active = ok and mode_live and not zi.manual and not zi.hold
+        if active:
             want = float((zo.get("priority") or {}).get("shift") or 0.0)
             if zi.away:
                 want = max(0.0, want)          # away: only ever raise heat (freeze guard), never deepen
         control["priority_offset"] = want
         if abs(want - current) < 0.25:
             return
+        # While the model is in charge, hold each value at least PRIORITY_MIN_WRITE_MINUTES in
+        # both directions (v0.9.3): someone walking into a warm room and then a cold one used to
+        # flip the offset to a value and back to 0 within a minute, re-writing the thermostats.
+        # Losing control (fallback, manual, hold, shadow) still clears it at once.
         last = self._offset_written.get(eid, 0.0)
-        if want != 0.0 and time.monotonic() - last < PRIORITY_MIN_WRITE_MINUTES * 60:
+        if active and time.monotonic() - last < PRIORITY_MIN_WRITE_MINUTES * 60:
             return
         await self.hass.services.async_call("input_number", "set_value", {"entity_id": eid, "value": want})
         self._offset_written[eid] = time.monotonic()
