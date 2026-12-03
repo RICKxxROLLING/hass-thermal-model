@@ -54,7 +54,8 @@ from .const import (
     STAGE_COMMANDED, profile_defaults, BACKUP_SUFFIX, SOURCE_MAX_AGE_MINUTES,
 )
 from .const import (
-    CONF_COMFORT_BLOCKS, CONF_DOORS_SCHEDULE, CONF_OCCUPANCY, CONF_PRECOOL_TARGET, PRECOOL_LOOKAHEAD_HOURS,
+    CALIBRATION_MIN_HOLDS, CALIBRATION_MIN_INTERVAL_H, CALIBRATION_SETTLE_MINUTES, CALIBRATION_STEP_AT,
+    CONF_CALIBRATION, CONF_COMFORT_BLOCKS, CONF_DOORS_SCHEDULE, CONF_OCCUPANCY, CONF_PRECOOL_TARGET, PRECOOL_LOOKAHEAD_HOURS,
     SCHEDULE_REFRESH_MINUTES,
 )
 from .precool import Target, block_intervals, decide, next_target
@@ -209,7 +210,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             z.setdefault(CONF_ROOMS, (defaults.get(z[CONF_NAME]) or {}).get(CONF_ROOMS, []))
             z.setdefault(CONF_POWER, (defaults.get(z[CONF_NAME]) or {}).get(CONF_POWER))
             # v0.8: entries made earlier pick up their profile's comfort blocks and pre-cool helper.
-            for key in (CONF_COMFORT_BLOCKS, CONF_PRECOOL_TARGET, CONF_WALL):
+            for key in (CONF_COMFORT_BLOCKS, CONF_PRECOOL_TARGET, CONF_WALL, CONF_CALIBRATION):
                 z.setdefault(key, (defaults.get(z[CONF_NAME]) or {}).get(key))
         self.cfg.setdefault(CONF_OCCUPANCY, self.defaults.get(CONF_OCCUPANCY))
         self.cfg.setdefault(CONF_DOORS_SCHEDULE, self.defaults.get(CONF_DOORS_SCHEDULE))
@@ -251,6 +252,11 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # v0.9.1: room reading vs the unit's own thermostat, learned from holds (IR-controlled zones)
         self.sp_offsets: dict[str, OffsetLearner] = {
             z[CONF_NAME]: OffsetLearner() for z in self.zones if z.get(CONF_STAGE_SOURCE) == STAGE_COMMANDED}
+        # v0.9.5: room-sensor auto-calibration (zones with a calibration entity and an offset learner)
+        self.cal_zones = [z[CONF_NAME] for z in self.zones
+                          if z.get(CONF_CALIBRATION) and z[CONF_NAME] in self.sp_offsets]
+        self.autocal: dict[str, bool] = {n: True for n in self.cal_zones}
+        self.cal: dict[str, dict[str, Any]] = {n: {} for n in self.cal_zones}  # known, pending, last_change, count_at
         self._walls_at: dict[str, float] = {}
         self.buffers: dict[str, deque[Sample]] = {
             z[CONF_NAME]: deque(maxlen=BUFFER_MINUTES + 10) for z in self.zones
@@ -309,6 +315,12 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.room_toggles = {k: bool(v) for k, v in (data.get("room_toggles") or {}).items()}
         self.precool_active = {k: dict(v) for k, v in (data.get("precool_active") or {}).items()
                                if isinstance(v, dict)}
+        for n, on in (data.get("autocal") or {}).items():
+            if n in self.autocal:
+                self.autocal[n] = bool(on)
+        for n, c in (data.get("cal") or {}).items():
+            if n in self.cal and isinstance(c, dict):
+                self.cal[n] = dict(c)
         self.reading_corrections = {n: [dict(c) for c in v] for n, v in (data.get("reading_corrections") or {}).items()
                                     if isinstance(v, list)}
         for name, od in (data.get("sp_offsets") or {}).items():
@@ -345,6 +357,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "precool_active": self.precool_active,
             "sp_offsets": {n: o.to_dict() for n, o in self.sp_offsets.items()},
             "reading_corrections": self.reading_corrections,
+            "autocal": self.autocal,
+            "cal": self.cal,
             "walls": {n: [w, self._walls_at[n]] for n, w in self.walls.items()
                       if w is not None and n in self._walls_at},
             "param_history": self.param_history,
@@ -354,6 +368,78 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_save(self) -> None:
         await self.store.async_save(self._store_data())
         self._last_save = time.monotonic()
+
+    def _calibration_watch(self, z: dict[str, Any], now: float) -> None:
+        """Notice offset changes on the room sensor (ours or by hand) and recalibrate once the
+        first reading on the new scale has arrived."""
+        name = z[CONF_NAME]
+        c = self.cal.get(name)
+        if c is None:
+            return
+        st = self._state(z.get(CONF_CALIBRATION))
+        cur = _num(st.state) if st is not None else None
+        if cur is not None:
+            known = c.get("known")
+            if known is None:
+                c["known"] = cur
+            elif cur != known:
+                pend = c.get("pending")
+                delta = cur - known + (pend["delta"] if pend else 0.0)
+                c["pending"] = {"delta": delta, "since": now}
+                c["known"] = cur
+                c["last_change"] = now
+                self._log("calibration", name, f"room sensor offset {known:+g} → {cur:+g} °F")
+        pend = c.get("pending")
+        if not pend:
+            return
+        ctl = self._state(z.get(CONF_CONTROL_CLIMATE)) or self._state(z.get(CONF_EQUIPMENT_CLIMATE))
+        upd = ctl.last_updated.timestamp() if ctl is not None else 0.0
+        if upd > pend["since"] + 5 or now - pend["since"] > CALIBRATION_SETTLE_MINUTES * 60:
+            at = upd if upd > pend["since"] + 5 else now
+            c.pop("pending", None)
+            if pend["delta"]:
+                self.sensor_recalibrated(name, pend["delta"], at)
+                lr = self.sp_offsets.get(name)
+                c["count_at"] = lr.count if lr is not None else 0
+
+    async def _calibration_step(self) -> None:
+        """Move each room sensor's offset 1 °F toward where its unit's own thermostat reads."""
+        now = dt_util.utcnow().timestamp()
+        for z in self.zones:
+            name = z[CONF_NAME]
+            c, lr = self.cal.get(name), self.sp_offsets.get(name)
+            if c is None or lr is None or not self.autocal.get(name) or c.get("pending"):
+                continue
+            if lr.count - int(c.get("count_at", 0)) < CALIBRATION_MIN_HOLDS:
+                continue
+            if now - float(c.get("last_change", 0)) < CALIBRATION_MIN_INTERVAL_H * 3600:
+                continue
+            gap = lr.offset          # room plateau − setpoint, on the current scale
+            if abs(gap) < CALIBRATION_STEP_AT:
+                continue
+            eid = z.get(CONF_CALIBRATION)
+            st = self._state(eid)
+            cur = _num(st.state) if st is not None else None
+            if cur is None:
+                continue
+            lo, hi = _num(st.attributes.get("min")), _num(st.attributes.get("max"))
+            new = cur - (1.0 if gap > 0 else -1.0)
+            if (lo is not None and new < lo) or (hi is not None and new > hi):
+                continue
+            try:
+                await self.hass.services.async_call("number", "set_value", {"entity_id": eid, "value": new},
+                                                    blocking=True)
+            except HomeAssistantError as err:
+                _LOGGER.warning("thermal_model calibration of %s failed: %s", name, err)
+                continue
+            c["last_change"] = now
+            self._log("calibration", name, f"room reads {gap:+.1f} °F vs its unit's thermostat: "
+                                           f"offset {cur:+g} → {new:+g} °F")
+
+    async def async_set_autocal(self, name: str, on: bool) -> None:
+        self.autocal[name] = on
+        await self.async_save()
+        await self.async_request_refresh()
 
     def _corrected(self, name: str, t: float, tin: float | None) -> float | None:
         """A historical room reading on today's sensor scale (after any recalibration)."""
@@ -454,6 +540,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         out: dict[str, Sample] = {}
         for z in self.zones:
             name = z[CONF_NAME]
+            self._calibration_watch(z, now.timestamp())
             w, at = self._step_wall(self.models[name], self.walls.get(name), self._walls_at.get(name),
                                     now.timestamp(), tins[name], tout)
             self.walls[name] = w
@@ -550,6 +637,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         if learn_tick and not self.backfill_running:
             self._snapshot_params(time.time())
+            if self.cal_zones:
+                await self._calibration_step()
         new_recovery = self._observe_scorecard(samples, prev)
         self._learn_power(samples)
 
@@ -1771,6 +1860,15 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 zo["sp_offset"] = round(lr.value, 2)
                 zo["sp_offset_info"] = {"learned": round(lr.offset, 2), "holds_seen": lr.count,
                                         "last_hold": round(lr.last_obs, 2) if lr.last_obs is not None else None}
+                if name in self.cal:
+                    c = self.cal[name]
+                    st = self._state(z.get(CONF_CALIBRATION))
+                    zo["sp_offset_info"].update(
+                        auto_calibrate=self.autocal.get(name), sensor_offset=_num(st.state) if st else None,
+                        last_change=(datetime.fromtimestamp(c["last_change"], tz=dt_util.UTC).isoformat()
+                                     if c.get("last_change") else None),
+                        waiting_for_new_reading=bool(c.get("pending")),
+                        holds_since_change=lr.count - int(c.get("count_at", 0)))
             if model.wall is not None:
                 zo["wall_temp"] = self.walls.get(name)
                 zo["wall"] = {"tau_in_h": model.wall[0], "tau_out_h": model.wall[1],

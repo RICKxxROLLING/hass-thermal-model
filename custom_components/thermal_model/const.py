@@ -84,6 +84,11 @@ CONF_WALL = "wall"                            # per zone: {"tau_in": h, "tau_out
 CONF_APPLIANCES_OFF = "appliances_off"        # entity that is "on" while the zone's appliances are off
 
 # ---- v0.8: pre-cool from a comfort schedule and arrivals (absent keys: nothing changes) ----
+CONF_CALIBRATION = "calibration_number"       # per zone: room sensor's offset entity (Cielo), auto-calibrated (v0.9.5)
+CALIBRATION_MIN_HOLDS = 3                     # holds since the last change before another step
+CALIBRATION_MIN_INTERVAL_H = 20               # at most one 1 °F step a day
+CALIBRATION_STEP_AT = 0.75                    # learned gap (°F) that triggers a step
+CALIBRATION_SETTLE_MINUTES = 60               # wait this long for the first reading on the new scale
 CONF_DOORS_SCHEDULE = "doors_schedule"        # schedule the doors-closed entity follows (when it's a template)
 CONF_OCCUPANCY = "occupancy"                  # entities meaning "someone is there": person/device_tracker home, else on
 CONF_COMFORT_BLOCKS = "comfort_blocks"        # per zone: [{"schedule": schedule.x, "setpoint": input_number.y}]
@@ -231,6 +236,7 @@ FIGTREE_COTTAGE_DEFAULTS = {
                 {"schedule": "schedule.cottage_night_hours", "setpoint": "input_number.cottage_kitchen_night_setpoint"},
             ],
             CONF_PRECOOL_TARGET: "input_number.cottage_precool_kitchen",
+            CONF_CALIBRATION: "number.cottage_bedroom_kitchen_temperature_offset",
         },
         {
             CONF_NAME: "Cottage Bedroom",
@@ -249,6 +255,7 @@ FIGTREE_COTTAGE_DEFAULTS = {
                 {"schedule": "schedule.cottage_night_hours", "setpoint": "input_number.cottage_comfort_setpoint"},
             ],
             CONF_PRECOOL_TARGET: "input_number.cottage_precool_bedroom",
+            CONF_CALIBRATION: "number.cottage_bedroom_temperature_offset",
         },
     ],
 }

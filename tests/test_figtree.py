@@ -300,3 +300,55 @@ async def test_figtree_sensor_recalibrated(hass: HomeAssistant, freezer) -> None
     assert coord._corrected(name, at + 60, 80.0) == 80.0      # readings after: as they are
     assert coord._corrected("Cottage Kitchen", at - 60, 80.0) == 80.0
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_figtree_auto_calibration(hass: HomeAssistant, freezer) -> None:
+    """Offset changes are picked up as recalibrations; the learned gap steers the Cielo offset."""
+    set_figtree_states(hass)
+    num = "number.cottage_bedroom_temperature_offset"
+    hass.states.async_set(num, "2", {"min": -10, "max": 10})
+    calls = []
+
+    async def set_value(call):
+        calls.append(dict(call.data))
+        hass.states.async_set(num, str(call.data["value"]), {"min": -10, "max": 10})
+
+    hass.services.async_register("number", "set_value", set_value)
+    entry = MockConfigEntry(domain=DOMAIN, data=FIGTREE_COTTAGE_DEFAULTS, unique_id=DOMAIN)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    coord = entry.runtime_data
+    name = "Cottage Bedroom"
+    await coord.async_refresh()
+    assert coord.cal[name]["known"] == 2.0
+    assert hass.states.get("switch.thermal_model_cottage_bedroom_auto_calibrate_room_sensor").state == "on"
+
+    # By hand in the Cielo app: +2 → 0. Recalibrated once the next reading arrives.
+    hass.states.async_set(num, "0", {"min": -10, "max": 10})
+    freezer.tick(60)
+    await coord.async_refresh()
+    assert coord.cal[name].get("pending", {}).get("delta") == -2.0
+    freezer.tick(60)
+    st = hass.states.get("climate.cottage_bedroom")
+    hass.states.async_set("climate.cottage_bedroom", st.state, {**st.attributes, "current_temperature": 82})
+    await coord.async_refresh()
+    assert "pending" not in coord.cal[name]
+    assert coord.reading_corrections[name][-1]["delta"] == -2.0
+
+    # Learned: the room settles 1.5 °F above the setpoint over 3 holds → offset steps 1 °F down.
+    lr = coord.sp_offsets[name]
+    lr.offset, lr.count = 1.5, 3
+    coord.cal[name]["count_at"], coord.cal[name]["last_change"] = 0, 0
+    await coord._calibration_step()
+    assert calls[-1] == {"entity_id": num, "value": -1.0}
+    # No second step until a day and three more holds have passed.
+    await coord._calibration_step()
+    assert len(calls) == 1
+    # Switched off: no steps.
+    await hass.services.async_call("switch", "turn_off", {"entity_id":
+                                   "switch.thermal_model_cottage_bedroom_auto_calibrate_room_sensor"}, blocking=True)
+    coord.cal[name]["last_change"], coord.cal[name]["count_at"] = 0, -10
+    await coord._calibration_step()
+    assert len(calls) == 1
+    assert await hass.config_entries.async_unload(entry.entry_id)
