@@ -80,6 +80,7 @@ CONF_WALL = "wall"                            # per zone: {"tau_in": h, "tau_out
 CONF_APPLIANCES_OFF = "appliances_off"        # entity that is "on" while the zone's appliances are off
 
 # ---- v0.8: pre-cool from a comfort schedule and arrivals (absent keys: nothing changes) ----
+CONF_DOORS_SCHEDULE = "doors_schedule"        # schedule the doors-closed entity follows (when it's a template)
 CONF_OCCUPANCY = "occupancy"                  # entities meaning "someone is there": person/device_tracker home, else on
 CONF_COMFORT_BLOCKS = "comfort_blocks"        # per zone: [{"schedule": schedule.x, "setpoint": input_number.y}]
 CONF_PRECOOL_TARGET = "precool_target"        # per zone: input_number the model sets to the target (0 = none) when live
@@ -190,6 +191,8 @@ FIGTREE_COTTAGE_DEFAULTS = {
     # On only at night while Riley or guests are there; an empty cottage is left with doors open.
     CONF_DOORS_CLOSED: "binary_sensor.cottage_doors_closed",
     CONF_OCCUPANCY: ["person.riley", "input_boolean.cottage_occupied"],
+    # binary_sensor.cottage_doors_closed = this schedule AND someone staying
+    CONF_DOORS_SCHEDULE: "schedule.bedroom_night_hours",
     CONF_PEOPLE: [
         {"name": "Riley", "person": "person.riley", "tracker": "device_tracker.rileys_iphone", "waze": None},
     ],

@@ -54,7 +54,7 @@ from .const import (
     STAGE_COMMANDED, profile_defaults, BACKUP_SUFFIX, SOURCE_MAX_AGE_MINUTES,
 )
 from .const import (
-    CONF_COMFORT_BLOCKS, CONF_OCCUPANCY, CONF_PRECOOL_TARGET, PRECOOL_LOOKAHEAD_HOURS,
+    CONF_COMFORT_BLOCKS, CONF_DOORS_SCHEDULE, CONF_OCCUPANCY, CONF_PRECOOL_TARGET, PRECOOL_LOOKAHEAD_HOURS,
     SCHEDULE_REFRESH_MINUTES,
 )
 from .precool import Target, block_intervals, decide, next_target
@@ -212,6 +212,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             for key in (CONF_COMFORT_BLOCKS, CONF_PRECOOL_TARGET, CONF_WALL):
                 z.setdefault(key, (defaults.get(z[CONF_NAME]) or {}).get(key))
         self.cfg.setdefault(CONF_OCCUPANCY, self.defaults.get(CONF_OCCUPANCY))
+        self.cfg.setdefault(CONF_DOORS_SCHEDULE, self.defaults.get(CONF_DOORS_SCHEDULE))
         self.precool_zones = [z[CONF_NAME] for z in self.zones if z.get(CONF_COMFORT_BLOCKS)]
         self.schedules: dict[str, dict] = {}          # schedule entity → weekly config
         self._schedules_at = 0.0
@@ -470,10 +471,21 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         st = self._state(self.cfg.get(CONF_DOORS_CLOSED))
         nxt = st.attributes.get("next_event") if st is not None else None
         when = dt_util.parse_datetime(nxt) if isinstance(nxt, str) else nxt
+        after = 1.0 - self._door(st)
         if not isinstance(when, datetime):
-            return None
+            # A template doors entity (e.g. "night schedule AND someone staying") has no
+            # next_event: take the change from the schedule it follows.
+            sch = self._state(self.cfg.get(CONF_DOORS_SCHEDULE))
+            nxt = sch.attributes.get("next_event") if sch is not None else None
+            when = dt_util.parse_datetime(nxt) if isinstance(nxt, str) else nxt
+            if not isinstance(when, datetime):
+                return None
+            closes = sch.state == "off" and self._occupied()
+            after = 0.0 if closes else 1.0
+            if after == self._door(st):
+                return None
         minutes = int((when - dt_util.utcnow()).total_seconds() // 60)
-        return (minutes, 1.0 - self._door(st)) if minutes >= 0 else None
+        return (minutes, after) if minutes >= 0 else None
 
     # ---------------- main loop ----------------
 
@@ -1835,6 +1847,11 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 out[name]["path_runtime"] = sim["runtime"][name]
                 out[name]["path_end"] = pth[-1][1]
                 out[name]["path_3h"] = next((t for m, t, _ in pth if m >= 180), pth[-1][1])
+                if name in self.sp_offsets:
+                    # IR zones report no running state: holding at setpoint looks "idle", so a
+                    # held-stage 1-hour forecast would wrongly let the room drift. Use the
+                    # thermostat path, which keeps the unit holding its setpoint.
+                    out[name]["temp_in_60"] = next((t for m, t, _ in pth if m >= 60), pth[-1][1])
                 out[name]["outdoor_path"] = outdoor
 
         out["_meta"] = {

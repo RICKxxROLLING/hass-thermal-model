@@ -255,3 +255,21 @@ async def test_options_flow_changes_doors_entity(hass: HomeAssistant) -> None:
     assert entry.options["doors_closed"] == "binary_sensor.cottage_doors_closed"
     assert entry.options["zones"][0]["stage_source"] == "commanded"      # everything else kept
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_figtree_door_flip_from_schedule(hass: HomeAssistant) -> None:
+    """The doors helper is a template with no next_event: the change comes from the night schedule."""
+    set_figtree_states(hass)
+    hass.states.async_set("binary_sensor.cottage_doors_closed", "off")
+    entry = MockConfigEntry(domain=DOMAIN, data=FIGTREE_COTTAGE_DEFAULTS, unique_id=DOMAIN)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    coord = entry.runtime_data
+    # Empty cottage: doors stay open at 21:00, so no change is predicted.
+    assert coord._door_flip() is None
+    # Riley home: they close when night hours start.
+    hass.states.async_set("person.riley", "home")
+    flip = coord._door_flip()
+    assert flip is not None and flip[1] == 0.0 and flip[0] >= 0
+    assert await hass.config_entries.async_unload(entry.entry_id)
