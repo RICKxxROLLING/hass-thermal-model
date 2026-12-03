@@ -39,7 +39,7 @@ class OffsetLearner:
     last_t: float = 0.0
     _sp: float | None = None
     _sp_since: float = 0.0
-    _readings: deque = field(default_factory=lambda: deque(maxlen=120))
+    _readings: deque = field(default_factory=lambda: deque(maxlen=600))   # room for sub-minute refreshes
 
     @property
     def value(self) -> float:
