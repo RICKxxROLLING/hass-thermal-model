@@ -217,6 +217,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.schedules: dict[str, dict] = {}          # schedule entity → weekly config
         self._schedules_at = 0.0
         self.precool_active: dict[str, dict[str, float]] = {}   # zone → {"since", "at", "setpoint"}
+        # v0.9.3: room-sensor recalibrations — readings before `until` get `delta` added (history replay)
+        self.reading_corrections: dict[str, list[dict[str, float]]] = {}
         self.rooms: dict[str, list[Room]] = {
             z[CONF_NAME]: [Room.from_dict(r) for r in z[CONF_ROOMS]] for z in self.zones
         }
@@ -307,6 +309,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.room_toggles = {k: bool(v) for k, v in (data.get("room_toggles") or {}).items()}
         self.precool_active = {k: dict(v) for k, v in (data.get("precool_active") or {}).items()
                                if isinstance(v, dict)}
+        self.reading_corrections = {n: [dict(c) for c in v] for n, v in (data.get("reading_corrections") or {}).items()
+                                    if isinstance(v, list)}
         for name, od in (data.get("sp_offsets") or {}).items():
             if name in self.sp_offsets:
                 self.sp_offsets[name].load_dict(od)
@@ -340,6 +344,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "room_layout": getattr(self, "room_layout", ROOM_LAYOUT),
             "precool_active": self.precool_active,
             "sp_offsets": {n: o.to_dict() for n, o in self.sp_offsets.items()},
+            "reading_corrections": self.reading_corrections,
             "walls": {n: [w, self._walls_at[n]] for n, w in self.walls.items()
                       if w is not None and n in self._walls_at},
             "param_history": self.param_history,
@@ -349,6 +354,39 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_save(self) -> None:
         await self.store.async_save(self._store_data())
         self._last_save = time.monotonic()
+
+    def _corrected(self, name: str, t: float, tin: float | None) -> float | None:
+        """A historical room reading on today's sensor scale (after any recalibration)."""
+        if tin is None:
+            return None
+        return tin + sum(c["delta"] for c in self.reading_corrections.get(name, ()) if t < c["until"])
+
+    def sensor_recalibrated(self, name: str, delta: float, at: float) -> dict[str, Any]:
+        """The zone's room sensor was recalibrated at `at`: readings before it were off by -delta.
+
+        Records the correction for history replays and moves everything learned on the old
+        scale onto the new one: buffered samples, the hidden wall temperature, the room-vs-unit
+        offset and any recovery being scored.
+        """
+        self.reading_corrections.setdefault(name, []).append({"until": at, "delta": delta})
+        moved = 0
+        for s in self.buffers.get(name, ()):
+            if s.t < at and s.tin is not None:
+                s.tin += delta
+                if s.twall is not None:
+                    s.twall += delta
+                moved += 1
+        if self.walls.get(name) is not None:
+            self.walls[name] += delta
+        lr = self.sp_offsets.get(name)
+        if lr is not None:
+            lr.shift(delta)
+        rec = self.scorecard.active.get(name)
+        if rec is not None and rec.t0 < at:
+            rec.tin0 += delta
+        self._outputs_dirty = True
+        return {"zone": name, "delta": delta, "at": at, "samples_moved": moved,
+                "wall": self.walls.get(name), "offset": lr.offset if lr is not None else None}
 
     def reset_zone(self, name: str) -> None:
         old = self.models[name]
@@ -2092,6 +2130,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     tins[name], self.cooling_only, self._offset(name, rctl, tins[name], t.timestamp(), roff),
                 )
                 others = [v for n, v in tins.items() if n != name and v is not None]
+                tins[name] = self._corrected(name, t.timestamp(), tins[name])
                 rwall[name] = self._step_wall(models[name], *rwall[name], t.timestamp(), tins[name], tout)
                 bufs[name].append(Sample(
                     t=t.timestamp(), tin=tins[name], tout=tout, wind=wind,

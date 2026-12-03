@@ -72,6 +72,14 @@ class OffsetLearner:
         self.last_obs, self.last_t = obs, t
         return obs
 
+    def shift(self, delta: float) -> None:
+        """The room sensor was recalibrated by `delta`: move what was learned onto the new scale."""
+        self.offset = max(-MAX_OFFSET, min(MAX_OFFSET, self.offset + delta))
+        if self.last_obs is not None:
+            self.last_obs += delta
+        self._readings.clear()
+        self._sp = None
+
     def to_dict(self) -> dict[str, Any]:
         return {"offset": self.offset, "count": self.count, "last_obs": self.last_obs, "last_t": self.last_t}
 
