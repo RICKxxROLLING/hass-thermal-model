@@ -98,3 +98,17 @@ def test_replay_error_steps_the_wall() -> None:
     samples = [Sample(t=t0 + i * 60, tin=75.0 + i * 0.05, tout=80.0, twall=85.0) for i in range(61)]
     err = replay_error(m, samples, 60)
     assert err is not None
+
+
+def test_seed_unused_starts_a_new_wall_at_the_zone_prior_but_keeps_learned_values():
+    from custom_components.thermal_model.model import IDX, ZoneModel
+    stored = ZoneModel().to_dict()                     # e.g. Beach before v0.9.4: mass never used
+    m = ZoneModel(prior={"mass": (0.5, 0.5)}, extras=("mass",), wall=(2.0, 30.0))
+    m.load_dict(stored)
+    assert m.theta[IDX["mass"]] == 0.0
+    assert m.seed_unused("mass") and m.theta[IDX["mass"]] == 0.5
+    assert not m.seed_unused("mass")                   # only once
+    learned = ZoneModel(prior={"mass": (0.27, 0.25)}, extras=("mass",), wall=(8.0, 30.0))
+    learned.theta[IDX["mass"]] = 0.31
+    learned.P[IDX["mass"]][0] = learned.P[0][IDX["mass"]] = 0.01
+    assert not learned.seed_unused("mass") and learned.theta[IDX["mass"]] == 0.31

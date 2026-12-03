@@ -73,11 +73,11 @@ async def test_config_flow_creates_beach_entry(hass: HomeAssistant) -> None:
     assert result["step_id"] == "zone"
     z = BEACH_DEFAULTS["zones"][0]
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {
-        k: v for k, v in z.items() if k not in ("name", "solar_prior", "schedule_key", "rooms", "power") and v})
+        k: v for k, v in z.items() if k not in ("name", "solar_prior", "schedule_key", "rooms", "power", "wall") and v})
     assert result["step_id"] == "zone"
     z = BEACH_DEFAULTS["zones"][1]
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {
-        k: v for k, v in z.items() if k not in ("name", "solar_prior", "schedule_key", "rooms", "power") and v})
+        k: v for k, v in z.items() if k not in ("name", "solar_prior", "schedule_key", "rooms", "power", "wall") and v})
     assert result["type"] == "create_entry"
     assert result["data"]["zones"][1]["boundary_temperature"] == "sensor.basement_temperature_2"
     await hass.async_block_till_done()

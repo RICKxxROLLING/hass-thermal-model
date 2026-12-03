@@ -59,6 +59,10 @@ PROFILE_FIGTREE_COTTAGE = "figtree_cottage"
 # 14 h free run): a wall node cut the simulation error from 0.38 to 0.14 °F; any tau_in of
 # 6–16 h fit about equally, tau_out ≥ 20 h; heat soak ≈ 0.27 /h.
 COTTAGE_WALL = {"tau_in": 8.0, "tau_out": 30.0}
+# Beach: wood frame, drywall, furnishings (v0.9.4, Riley 2026-12-02: "drywall walls as the
+# starting point"). Light mass that follows the room within a couple of hours and sits inside
+# the insulation, so it barely feels the outdoors. The heat soak itself is learned.
+BEACH_WALL = {"tau_in": 2.0, "tau_out": 30.0}
 CONF_COOLING_ONLY = "cooling_only"            # no heat pump / aux: those terms stay at 0, no heating switch
 CONF_WINDOW_MINUTES = "window_minutes"        # regression window; longer for whole-degree sensors
 CONF_DOORS_CLOSED = "doors_closed"            # entity that is "on" while interior doors are closed
@@ -128,6 +132,7 @@ BEACH_DEFAULTS = {
             CONF_BOUNDARY: None,
             # 3rd floor: heavy east glazing, vaulted 9→14 ft, roof exposure
             CONF_SOLAR_PRIOR: {"e": 1.2, "s": 0.6, "w": 0.6, "n": 0.15},
+            CONF_WALL: dict(BEACH_WALL),
             CONF_ROOMS: [
                 {"name": "Thermostat (landing)", "temperature": "sensor.upstairs_temperature",
                  "occupancy": "binary_sensor.upstairs_occupancy", "role": "thermostat"},
@@ -148,6 +153,7 @@ BEACH_DEFAULTS = {
             CONF_POWER: "sensor.hvac_downstairs_power",
             # 1st-floor garage / pump room side
             CONF_BOUNDARY: "sensor.basement_temperature_2",
+            CONF_WALL: dict(BEACH_WALL),
             CONF_SOLAR_PRIOR: {"e": 0.8, "s": 0.4, "w": 0.4, "n": 0.15},
             CONF_ROOMS: [
                 {"name": "Thermostat (hall)", "temperature": "sensor.downstairs_temperature",
@@ -258,8 +264,10 @@ def profile_defaults(cfg: dict) -> dict:
 # Per-zone thermal-mass priors from the floor plan. Envelope rate ≈ UA/C, so a
 # larger air volume and roof exposure shift the starting guesses.
 ZONE_PRIORS = {
-    "Upstairs": {"envelope": (0.045, 0.04), "coupling": (0.10, 0.10), "boundary": (0.0, 0.001)},
-    "Downstairs": {"envelope": (0.035, 0.04), "coupling": (0.12, 0.10), "boundary": (0.03, 0.05)},
+    "Upstairs": {"envelope": (0.045, 0.04), "coupling": (0.10, 0.10), "boundary": (0.0, 0.001),
+                 "mass": (0.5, 0.5)},
+    "Downstairs": {"envelope": (0.035, 0.04), "coupling": (0.12, 0.10), "boundary": (0.03, 0.05),
+                   "mass": (0.5, 0.5)},
     # Single-storey cottage, small air volume per ton: faster envelope, strong open-door
     # coupling by day, weak through closed doors at night. 2 tons each on ~500 / ~330 ft².
     "Cottage Kitchen": {"envelope": (0.08, 0.06), "coupling": (0.15, 0.12),

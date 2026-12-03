@@ -286,6 +286,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for name, mdata in (data.get("models") or {}).items():
             if name in self.models:
                 self.models[name].load_dict(mdata)
+        for name, model in self.models.items():
+            if model.wall is not None and model.seed_unused("mass"):
+                _LOGGER.info("%s: heat soak turned on, starting at %.2f /h", name, model.theta[model_idx("mass")])
         self.backfilled_at = data.get("backfilled_at")
         self.backfill_summary = data.get("backfill_summary", {})
         self.scorecard.load_dict(data.get("scorecard"))
