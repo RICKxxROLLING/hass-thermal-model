@@ -182,6 +182,9 @@
       },
       "cooling_control": {
         "name": "Model controls cooling"
+      },
+      "auto_calibrate": {
+        "name": "Auto-calibrate room sensor"
       }
     },
     "button": {

@@ -179,6 +179,17 @@ the first three. It is used wherever the model needs where the room actually set
 from the command, recovery targets and the scorecard. A backfill learns it from history too. New sensor
 **Room vs unit thermostat offset** (positive = room settles warmer than the setpoint).
 
+## Automatic room-sensor calibration (v0.9.5)
+
+For IR-controlled zones with a calibration entity (the Cielo's `number.*_temperature_offset`), the
+integration keeps the room sensor reading what the unit's own thermostat reads. The room-vs-unit
+offset learner measures where the room settles relative to the setpoint during holds; once three
+holds agree on a gap of 0.75 °F or more, it moves the sensor's offset 1 °F to cancel it, at most once
+a day. Every offset change — its own or one made by hand in the Cielo app — is recorded as a
+recalibration once the first reading on the new scale arrives (see `sensor_recalibrated`), so history,
+the wall estimate and the learned offset stay consistent. **Auto-calibrate room sensor** switch per
+zone (on by default).
+
 ## Services
 - `thermal_model.predict`: `zone`, `target`, `mode` (heat / heat_aux / cool / off), optional `other_zones_mode` and `max_minutes`. Returns minutes with p10/p90.
 - `thermal_model.backfill`: replays N days of recorder history.
