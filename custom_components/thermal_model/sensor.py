@@ -190,6 +190,21 @@ SENSORS: tuple[ThermalSensorDescription, ...] = (
         attrs=lambda z: {k: v for k, v in (z.get("precool") or {}).items() if k != "start_at"},
     ),
     ThermalSensorDescription(
+        key="heat_capacity", translation_key="heat_capacity",
+        native_unit_of_measurement="MJ/K", state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=0, entity_category=EntityCategory.DIAGNOSTIC,
+        value=lambda z: (z.get("physics") or {}).get("heat_capacity_mj_k"),
+        attrs=lambda z: z.get("physics") or {},
+    ),
+    ThermalSensorDescription(
+        key="envelope_ua", translation_key="envelope_ua",
+        native_unit_of_measurement="W/K", state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=0, entity_category=EntityCategory.DIAGNOSTIC,
+        value=lambda z: (z.get("physics") or {}).get("ua_w_k"),
+        attrs=lambda z: {k: v for k, v in (z.get("physics") or {}).items()
+                         if k in ("basis", "ua_btu_h_f", "geometry_ua_w_k", "learned_ua_w_k")},
+    ),
+    ThermalSensorDescription(
         key="model_rmse", translation_key="model_rmse",
         native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
         state_class=SensorStateClass.MEASUREMENT, suggested_display_precision=2,
@@ -210,6 +225,7 @@ HEATING_ONLY = {"heat_rate"}     # not created for a cooling-only house
 PRECOOL_ONLY = {"precool_start"}  # only for zones with comfort blocks
 WALL_ONLY = {"wall_temperature"}  # only for zones with a wall node
 OFFSET_ONLY = {"setpoint_offset"}  # only for IR-controlled (commanded) zones
+GEOMETRY_ONLY = {"heat_capacity", "envelope_ua"}  # only for zones with measured geometry (v0.10)
 
 
 async def async_setup_entry(
@@ -221,7 +237,8 @@ async def async_setup_entry(
          if not (coord.cooling_only and desc.key in HEATING_ONLY)
          and not (desc.key in PRECOOL_ONLY and zone[CONF_NAME] not in coord.precool_zones)
          and not (desc.key in WALL_ONLY and coord.models[zone[CONF_NAME]].wall is None)
-         and not (desc.key in OFFSET_ONLY and zone[CONF_NAME] not in coord.sp_offsets)]
+         and not (desc.key in OFFSET_ONLY and zone[CONF_NAME] not in coord.sp_offsets)
+         and not (desc.key in GEOMETRY_ONLY and not zone.get("geometry"))]
         + [ReturnHomeSensor(coord)]
     )
 

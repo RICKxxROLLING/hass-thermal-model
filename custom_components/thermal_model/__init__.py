@@ -23,6 +23,32 @@ type ThermalConfigEntry = ConfigEntry[ThermalCoordinator]
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
+
+def migrate_zones(data: dict) -> dict:
+    """1.1 → 1.2 (v0.10): the Beach workshop (room "Basement") becomes boundary-only.
+
+    It sits behind a usually closed door, runs warmer than the zone, and is the
+    Downstairs boundary sensor; its comfort weight goes from 0.1 to 0, and its
+    freeze guard stays. Pure function, unit-tested.
+    """
+    import copy
+    new = copy.deepcopy(data)
+    for z in new.get("zones") or []:
+        for r in z.get("rooms") or []:
+            if r.get("name") == "Basement" and r.get("weight_scale") == 0.1:
+                r["weight_scale"] = 0.0
+    return new
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    if entry.version > 1:
+        return False
+    if entry.minor_version < 2:
+        hass.config_entries.async_update_entry(
+            entry, data=migrate_zones(dict(entry.data)), options=migrate_zones(dict(entry.options)),
+            minor_version=2)
+    return True
+
 PREDICT_SCHEMA = vol.Schema({
     vol.Required("zone"): cv.string,
     vol.Required("target"): vol.Coerce(float),

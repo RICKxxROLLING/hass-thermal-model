@@ -433,14 +433,15 @@ class ZoneModel:
     def seed_unused(self, name: str) -> bool:
         """Start a feature at this model's prior if it has never been learned.
 
-        A feature that has never had a non-zero input is still at the default prior
-        (0) with no covariance against anything else. When a zone turns it on later
-        (Beach's wall node, v0.9.4) the stored model would otherwise start it at 0
-        instead of the zone's own prior. Learned features are left alone.
+        A feature that has never had a non-zero input still has no covariance against
+        anything else (an input of 0 never couples it), and its value is whatever prior
+        the model was first built with. When a zone turns it on later (Beach's wall
+        node, v0.9.4; heat sources, v0.10) it starts at the zone's current prior
+        instead. Learned features are left alone.
         """
         i = IDX[name]
-        untouched = self.theta[i] == 0.0 and all(self.P[i][j] == 0.0 for j in range(DIM) if j != i)
-        if not untouched or self.prior[name][0] == 0.0:
+        untouched = all(self.P[i][j] == 0.0 for j in range(DIM) if j != i)
+        if not untouched or self.prior[name][0] == 0.0 or self.theta[i] == self.prior[name][0]:
             return False
         self.theta[i] = self.prior[name][0]
         for j in range(DIM):

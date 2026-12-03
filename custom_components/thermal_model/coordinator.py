@@ -59,7 +59,9 @@ from .const import (
     SCHEDULE_REFRESH_MINUTES,
 )
 from .precool import Target, block_intervals, decide, next_target
-from .const import CONF_WALL
+from .const import CONF_GEOMETRY, CONF_HEAT_SOURCES, CONF_WALL
+from . import geometry as geo
+from .heat_sources import all_metered, zone_kw
 from .setpoint_offset import OffsetLearner
 
 WALL_RESET_GAP_H = 12      # longer than this without a reading: restart the wall at the room temperature
@@ -210,7 +212,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             z.setdefault(CONF_ROOMS, (defaults.get(z[CONF_NAME]) or {}).get(CONF_ROOMS, []))
             z.setdefault(CONF_POWER, (defaults.get(z[CONF_NAME]) or {}).get(CONF_POWER))
             # v0.8: entries made earlier pick up their profile's comfort blocks and pre-cool helper.
-            for key in (CONF_COMFORT_BLOCKS, CONF_PRECOOL_TARGET, CONF_WALL, CONF_CALIBRATION):
+            for key in (CONF_COMFORT_BLOCKS, CONF_PRECOOL_TARGET, CONF_WALL, CONF_CALIBRATION,
+                        CONF_GEOMETRY, CONF_HEAT_SOURCES):
                 z.setdefault(key, (defaults.get(z[CONF_NAME]) or {}).get(key))
         self.cfg.setdefault(CONF_OCCUPANCY, self.defaults.get(CONF_OCCUPANCY))
         self.cfg.setdefault(CONF_DOORS_SCHEDULE, self.defaults.get(CONF_DOORS_SCHEDULE))
@@ -235,13 +238,19 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._run_start: dict[str, tuple[float, float | None]] = {}
         self.room_toggles: dict[str, bool] = {}       # room name → marked in use (bedroom switches)
         self._offset_written: dict[str, float] = {}
+        self._src_mem: dict[str, list[bool]] = {}    # v0.10: heat-source on/off (hysteresis)
         self.models: dict[str, ZoneModel] = {}
         for z in self.zones:
             prior = dict(ZONE_PRIORS.get(z[CONF_NAME], {}))
-            for face, w in (z.get(CONF_SOLAR_PRIOR) or {}).items():
+            geom = z.get(CONF_GEOMETRY)
+            # v0.10: measured glass replaces the hand-set solar weights
+            solar = geo.solar_prior(geom) if geom else (z.get(CONF_SOLAR_PRIOR) or {})
+            for face, w in solar.items():
                 prior[f"solar_{face}"] = (float(w), 0.2 if face == "n" else 1.0)
+            if geom and z.get(CONF_HEAT_SOURCES) and geo.appliance_prior(geom):
+                prior["appliance"] = geo.appliance_prior(geom)    # °F/h per kW = 1 / heat capacity
             extras = tuple(f for f, used in (("coupling_closed", bool(self.cfg.get(CONF_DOORS_CLOSED))),
-                                             ("appliance", bool(z.get(CONF_APPLIANCES_OFF))),
+                                             ("appliance", bool(z.get(CONF_APPLIANCES_OFF) or z.get(CONF_HEAT_SOURCES))),
                                              ("mass", bool(z.get(CONF_WALL)))) if used)
             wall = z.get(CONF_WALL)
             self.models[z[CONF_NAME]] = ZoneModel(
@@ -297,6 +306,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for name, model in self.models.items():
             if model.wall is not None and model.seed_unused("mass"):
                 _LOGGER.info("%s: heat soak turned on, starting at %.2f /h", name, model.theta[model_idx("mass")])
+            if "appliance" in model.extras and model.seed_unused("appliance"):
+                _LOGGER.info("%s: heat sources turned on, starting at %.2f °F/h per kW",
+                             name, model.theta[model_idx("appliance")])
         self.backfilled_at = data.get("backfilled_at")
         self.backfill_summary = data.get("backfill_summary", {})
         self.scorecard.load_dict(data.get("scorecard"))
@@ -559,7 +571,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 solar=solar, hp=hp, aux=aux, cool=cool,
                 rh=self._value(z.get(CONF_HUMIDITY)), hour=hour, aux_known=aux_known,
                 excluded=opened or not known,
-                door=door, appliance=self._appliance(self._state(z.get(CONF_APPLIANCES_OFF))),
+                door=door, appliance=self._gain_input(z, self._state, self._src_mem),
                 active=active, twall=w,
             )
         return out
@@ -593,6 +605,53 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _appliance(st: State | None) -> float:
         """1.0 while the zone's switchable appliances run (their "appliances off" entity is off)."""
         return 1.0 if st is not None and st.state == "off" else 0.0
+
+    @staticmethod
+    def _physics(z: dict[str, Any], model: ZoneModel, s: Sample) -> dict[str, Any]:
+        """Effective heat capacity and UA (v0.10): learned where a meter allows, else from geometry.
+
+        The appliance coefficient is °F/h per kW, so with metered sources its inverse is the
+        zone's heat capacity, and envelope × capacity is its UA. A nominal source (the gas
+        range) also absorbs how wrong its nominal kW is, so it can't calibrate the capacity.
+        """
+        geom = z[CONF_GEOMETRY]
+        sources = z.get(CONF_HEAT_SOURCES) or []
+        i = model_idx("appliance")
+        learned_frac = max(0.0, min(1.0, 1.0 - model.P[i][i] / model.p_max[i])) if model.p_max[i] else 0.0
+        c_geo, ua_geo = geo.heat_capacity_estimate(geom), geo.ua_estimate(geom)
+        env = model.theta[model_idx("envelope")]
+        lp = geo.learned_physics(env, model.theta[i]) if sources else None
+        use_learned = bool(lp) and all_metered(sources) and learned_frac >= 0.5
+        c = lp[0] if use_learned else c_geo
+        ua = lp[1] if use_learned else (env * c_geo * geo.KW_PER_F_TO_W_PER_K if c_geo else None)
+        return {
+            "heat_capacity_mj_k": round(c * geo.KWH_PER_F_TO_MJ_PER_K, 1) if c else None,
+            "ua_w_k": round(ua, 0) if ua else None,
+            "basis": "learned from metered heat sources" if use_learned else "geometry estimate",
+            "heat_capacity_btu_f": round(c * geo.BTU_PER_KWH) if c else None,
+            "ua_btu_h_f": round(ua / geo.KW_PER_F_TO_W_PER_K * geo.BTU_PER_KWH, 0) if ua else None,
+            "geometry_heat_capacity_mj_k": round(c_geo * geo.KWH_PER_F_TO_MJ_PER_K, 1) if c_geo else None,
+            "geometry_ua_w_k": round(ua_geo, 0) if ua_geo else None,
+            "learned_heat_capacity_mj_k": round(lp[0] * geo.KWH_PER_F_TO_MJ_PER_K, 1) if lp else None,
+            "learned_ua_w_k": round(lp[1], 0) if lp else None,
+            "gain_per_kw_f_h": round(model.theta[i], 3),
+            "gain_learned_fraction": round(learned_frac, 2),
+            "heat_sources_kw": s.appliance if sources else None,
+            "heat_sources": [src.get("name") or src.get("entity") for src in sources],
+            "floor_m2": geom.get("floor_m2"), "volume_m3": geom.get("volume_m3"),
+            "effective_glass_m2": {f: round(v, 2) for f, v in geo.effective_glass(geom).items()},
+        }
+
+    def _gain_input(self, z: dict[str, Any], get_state, mem: dict[str, list[bool]]) -> float:
+        """The zone's `appliance` input: kW from its heat sources (v0.10), else the on/off flag."""
+        sources = z.get(CONF_HEAT_SOURCES) or []
+        if not sources:
+            return self._appliance(get_state(z.get(CONF_APPLIANCES_OFF)))
+        states = []
+        for src in sources:
+            st = get_state(src.get("entity"))
+            states.append(st.state if st is not None else None)
+        return zone_kw(sources, states, mem.setdefault(z[CONF_NAME], []))
 
     def _door_flip(self) -> tuple[int, float] | None:
         """(minutes from now, door value after) when the doors-closed entity is a schedule."""
@@ -1873,6 +1932,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 zo["wall_temp"] = self.walls.get(name)
                 zo["wall"] = {"tau_in_h": model.wall[0], "tau_out_h": model.wall[1],
                               "heat_soak_per_h": round(model.theta[model_idx("mass")], 3)}
+            if z.get(CONF_GEOMETRY):
+                zo["physics"] = self._physics(z, model, s)
             zo["temp_in_60"] = temp_60.get(name)
             if not self.cooling_only:
                 zo["heat_rate"] = model.rate(s.tin, self._inputs_from_sample(s, hp=1.0, aux=0.0, cool=0.0))
@@ -2114,6 +2175,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         CONF_TEMPERATURE, CONF_HUMIDITY, CONF_BOUNDARY, CONF_APPLIANCES_OFF):
                 if z.get(key):
                     ids.add(z[key])
+            ids.update(src["entity"] for src in (z.get(CONF_HEAT_SOURCES) or []) if src.get("entity"))
         return await get_instance(self.hass).async_add_executor_job(
             lambda: history.get_significant_states(
                 self.hass, start, end, list(ids), None,
@@ -2195,6 +2257,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         bufs: dict[str, deque[Sample]] = {z[CONF_NAME]: deque(maxlen=BUFFER_MINUTES + 10) for z in self.zones}
         rwall: dict[str, tuple[float | None, float | None]] = {z[CONF_NAME]: (None, None) for z in self.zones}
+        src_mem: dict[str, list[bool]] = {}
         roff = {n: OffsetLearner() for n in self.sp_offsets}
         counts = {z[CONF_NAME]: {"windows": 0, "rejected_before": models[z[CONF_NAME]].rejected}
                   for z in self.zones}
@@ -2236,7 +2299,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     tbound=val(z.get(CONF_BOUNDARY), t), solar=solar,
                     hp=hp, aux=aux, cool=cool, rh=val(z.get(CONF_HUMIDITY), t),
                     hour=hour, aux_known=aux_known, excluded=not known,
-                    door=door, appliance=self._appliance(get(z.get(CONF_APPLIANCES_OFF), t)),
+                    door=door, appliance=self._gain_input(z, lambda e: get(e, t), src_mem),
                     active=active, twall=rwall[name][0],
                 ))
             minute += 1
