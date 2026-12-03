@@ -185,6 +185,9 @@ async def test_figtree_shadow_cooling_only(hass: HomeAssistant, freezer) -> None
     assert run is not None and run["mode"] == "cool" and run["tin0"] == 85.0
     bed = hass.states.get("sensor.thermal_model_cottage_bedroom_hvac_stage")
     assert bed.state == "idle"
+    # v0.9.2: with no schedule the predicted path holds the AC at its current setpoint
+    path3 = hass.states.get("sensor.thermal_model_cottage_kitchen_predicted_temperature_in_3_hours")
+    assert path3.attributes["runtime_minutes"]["cool"] > 0, path3.attributes["runtime_minutes"]
 
     # Shadow: nothing in control, no Beach helpers touched, thermostats untouched
     ic = hass.states.get("binary_sensor.thermal_model_cottage_kitchen_model_in_control")

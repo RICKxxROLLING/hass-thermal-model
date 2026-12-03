@@ -608,14 +608,32 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     hourly.append((start.timestamp(), kw))
         self.pv_hourly = sorted(hourly)
 
+    def _current_setpoint(self, z: dict[str, Any], ctl: State | None, zs: dict[str, Any]) -> Setpoint:
+        """What the control thermostat is holding now, for the predicted path.
+
+        Houses with a schedule pass it in `zs`; without one (Figtree) it is read from
+        the thermostat itself, so the path keeps the AC running instead of assuming
+        it's off. IR-controlled zones hold where the room actually settles
+        (setpoint + learned offset).
+        """
+        mode = ctl.state if ctl is not None else "off"
+        cur_t, lo, hi = zs.get("cur_temp"), zs.get("cur_low"), zs.get("cur_high")
+        if ctl is not None and not zs:
+            cur_t = _num(ctl.attributes.get("temperature"))
+            lo = _num(ctl.attributes.get("target_temp_low"))
+            hi = _num(ctl.attributes.get("target_temp_high"))
+        off = self.sp_offsets.get(z[CONF_NAME])
+        if off is not None and mode == "cool" and cur_t is not None:
+            cur_t += off.value
+        return Setpoint(0, mode, low=cur_t if mode == "heat" else lo, high=cur_t if mode == "cool" else hi)
+
     def _plan_at(self, z: dict[str, Any], sched: dict[str, Any], start: int, aux: bool = False) -> list[Setpoint]:
         """Hold the current setpoint, then switch to the next block's target at `start`."""
         name = z[CONF_NAME]
         ctl = self._state(z.get(CONF_CONTROL_CLIMATE))
         mode = ctl.state if ctl is not None else "off"
         zs = (sched.get("zones") or {}).get(name, {})
-        plans = [Setpoint(0, mode, low=zs.get("cur_temp") if mode == "heat" else zs.get("cur_low"),
-                          high=zs.get("cur_temp") if mode == "cool" else zs.get("cur_high"))]
+        plans = [self._current_setpoint(z, ctl, zs)]
         c, band, start = zs.get("setpoint"), zs.get("band"), max(0, start)
         if mode == "heat" and c is not None:
             plans.append(Setpoint(start, "heat", low=c, aux=aux))
@@ -1321,9 +1339,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ctl = self._state(z.get(CONF_CONTROL_CLIMATE))
         mode = ctl.state if ctl is not None else "off"
         zs = (sched.get("zones") or {}).get(name, {})
-        cur = Setpoint(0, mode, low=zs.get("cur_temp") if mode == "heat" else zs.get("cur_low"),
-                       high=zs.get("cur_temp") if mode == "cool" else zs.get("cur_high"))
-        plans = [cur]
+        plans = [self._current_setpoint(z, ctl, zs)]
         if not sched or sched.get("hold") or zs.get("manual") or zs.get("away") or mode == "off":
             return plans
         start = int(sched["minutes_left"])
