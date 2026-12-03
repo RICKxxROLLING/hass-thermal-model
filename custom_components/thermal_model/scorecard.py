@@ -8,7 +8,9 @@ actually began. Both models' predictions are frozen when it's picked up.
 
 It counts as reached when the zone gets within `reach_tol` of the setpoint, or
 when the equipment shuts off within `stop_tol` of it — the ecobee stops on its
-own reading, which the cloud often reports a few tenths short. Pure Python.
+own reading, which the cloud often reports a few tenths short. Switching the zone
+off within `stop_tol` also counts: IR units (Cielo) have no running report, and the
+learning-test scripts turn them off the moment the room reaches target. Pure Python.
 """
 
 from __future__ import annotations
@@ -54,6 +56,14 @@ class Scorecard:
         """Feed one 1-minute observation for a zone."""
         rec = self.active.get(zone)
         if rec is not None:
+            if tin is not None and mode != rec.mode and mode not in ("heat", "cool"):
+                # Switched off (by a script or person) at the moment it got there: the
+                # IR units have no running report, so the off command is the stop.
+                gap = (rec.target - tin) if rec.mode == "heat" else (tin - rec.target)
+                if gap <= self.stop_tol:
+                    rec.actual = (now - rec.t0) / 60.0
+                    self._finish(zone, now, "reached")
+                    return
             if tin is None or mode != rec.mode or target is None or abs(target - rec.target) > 0.5:
                 self._finish(zone, now, "aborted")
                 return
