@@ -449,6 +449,19 @@ class ZoneModel:
         self.P[i][i] = self.p_max[i]
         return True
 
+    def reset_feature(self, name: str) -> None:
+        """Forget one learned feature: back to the prior, uncoupled from the rest (v0.10.2)."""
+        i = IDX[name]
+        self.theta[i] = self.prior[name][0]
+        for j in range(DIM):
+            self.P[i][j] = self.P[j][i] = 0.0
+        self.P[i][i] = self.p_max[i]
+
+    def learned_fraction(self, name: str) -> float:
+        """0 = still at its prior spread, 1 = pinned down by data."""
+        i = IDX[name]
+        return max(0.0, min(1.0, 1.0 - self.P[i][i] / self.p_max[i])) if self.p_max[i] else 0.0
+
     def named_params(self) -> dict[str, float]:
         return {n: round(self.theta[i], 4) for i, n in enumerate(FEATURES)}
 

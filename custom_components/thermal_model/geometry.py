@@ -39,6 +39,8 @@ EFFECTIVE_MASS_FACTOR = 25.0
 U_WALL = 0.4                     # W/m²K, insulated wood frame
 U_GLASS = 3.0                    # W/m²K, double glazing
 U_ROOF = 0.3                     # W/m²K, insulated roof/ceiling
+INFILTRATION_ACH = 0.5           # air changes per hour (coastal, windy; a starting guess)
+AIR_W_PER_M3_K_ACH = 0.335       # ρ·cp / 3600 s
 
 KWH_PER_F_TO_MJ_PER_K = 3.6 * 1.8
 KW_PER_F_TO_W_PER_K = 1000 * 1.8
@@ -78,13 +80,14 @@ def heat_capacity_estimate(geom: dict[str, Any]) -> float | None:
 
 
 def ua_estimate(geom: dict[str, Any]) -> float | None:
-    """Envelope UA from the measured areas, W/K (textbook U-values, a cross-check)."""
+    """Envelope UA from the measured areas plus air leakage, W/K (textbook values, a cross-check)."""
     wall = geom.get("exterior_wall_m2")
     if wall is None:
         return None
     glass = glass_total(geom)
     return (U_WALL * max(float(wall) - glass, 0.0) + U_GLASS * glass
-            + U_ROOF * float(geom.get("roof_m2") or 0.0))
+            + U_ROOF * float(geom.get("roof_m2") or 0.0)
+            + AIR_W_PER_M3_K_ACH * INFILTRATION_ACH * float(geom.get("volume_m3") or 0.0))
 
 
 def appliance_prior(geom: dict[str, Any]) -> tuple[float, float] | None:
@@ -102,3 +105,51 @@ def learned_physics(envelope: float, appliance: float) -> tuple[float, float] | 
         return None
     c = 1.0 / appliance
     return c, envelope * c * KW_PER_F_TO_W_PER_K
+
+
+# ---------------- v0.10.2: rated heat-pump capacity as the watt reference ----------------
+SANITY = 3.0          # a learned capacity more than 3× from the geometry estimate is not trusted
+MIN_LEARNED = 0.3     # a heat-pump knot must be at least this well learned to count
+GAIN_EXCITED_MIN = 600.0   # minutes of a heat source above 0.5 kW before its coefficient is trusted
+
+
+def hp_capacity_kw(eq: dict[str, Any], tout: float) -> float | None:
+    """Rated heating capacity (kW) at an outdoor temperature, linear between rated points."""
+    pts = sorted((float(t), float(b)) for t, b in (eq.get("hp_capacity_btuh") or {}).items())
+    if not pts:
+        return None
+    if len(pts) == 1:
+        return pts[0][1] / BTU_PER_KWH
+    if tout <= pts[0][0]:
+        (t0, b0), (t1, b1) = pts[0], pts[1]
+    elif tout >= pts[-1][0]:
+        (t0, b0), (t1, b1) = pts[-2], pts[-1]
+    else:
+        i = next(k for k in range(1, len(pts)) if pts[k][0] >= tout)
+        (t0, b0), (t1, b1) = pts[i - 1], pts[i]
+    b = b0 + (b1 - b0) * (tout - t0) / (t1 - t0)
+    return max(b, 0.0) / BTU_PER_KWH
+
+
+def capacity_from_heat_pump(knots: list[tuple[float, float, float]], eq: dict[str, Any]) -> tuple[float | None, list[dict]]:
+    """Heat capacity (kWh/°F) from the learned heat-pump rate at each knot.
+
+    knots: (outdoor °F, learned °F/h at full run, learned fraction). Each well-learned knot
+    says rate = rated kW / C; C comes from the weighted least-squares fit through the
+    origin (1/C = Σ f·kW·rate / Σ f·kW²), so one poorly fitted knot can't dominate. Knots
+    above 55 °F are skipped: heating there is rare, short and outside the rated points.
+    """
+    used, num, den = [], 0.0, 0.0
+    for t, rate, frac in knots:
+        cap = hp_capacity_kw(eq, t)
+        if t > 55 or frac < MIN_LEARNED or rate <= 0.2 or not cap:
+            continue
+        used.append({"outdoor_f": t, "rated_kw": round(cap, 2), "learned_f_per_h": round(rate, 2),
+                     "learned_fraction": round(frac, 2), "capacity_kwh_f": round(cap / rate, 3)})
+        num += frac * cap * rate
+        den += frac * cap * cap
+    return (den / num if num > 0 else None), used
+
+
+def plausible(c: float | None, c_geo: float | None) -> bool:
+    return bool(c) and (not c_geo or 1 / SANITY <= c / c_geo <= SANITY)

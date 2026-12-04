@@ -67,6 +67,18 @@ BEACH_WALL = {"tau_in": 2.0, "tau_out": 30.0}
 # [open, shaded]; shaded = under the covered deck/porch. Downstairs includes the basement
 # landing, entry and elevator lobby (open to the stairwell) but not the workshop, which is
 # behind a door and is the zone's boundary.
+# Nameplates and AHRI ratings (Riley, 2026-12-04). Heating capacity in BTU/h at outdoor °F
+# (AHRI; the 17 °F and 5 °F points include defrost). Both air handlers have 10 kW strips on 240 V.
+BEACH_EQUIPMENT_UPSTAIRS = {
+    "name": "Carrier 25HCE436C300, 3 ton single-stage (2020)",
+    "hp_capacity_btuh": {"47": 35000, "17": 21200},
+    "aux_kw": 10.0,
+}
+BEACH_EQUIPMENT_DOWNSTAIRS = {
+    "name": "Carrier 25SPA524A301 + FT4BNXB24L, 2 ton single-stage (2024), AHRI 213280173",
+    "hp_capacity_btuh": {"47": 22800, "17": 14400, "5": 11000},
+    "aux_kw": 10.0,
+}
 BEACH_GEOMETRY_UPSTAIRS = {
     "floor_m2": 102.9, "volume_m3": 337.4, "exterior_wall_m2": 135.0, "roof_m2": 103.0,
     "glass_m2": {"e": [18.5, 0.0], "ne": [0.9, 0.0], "se": [0.9, 0.0], "s": [0.95, 0.75],
@@ -99,6 +111,7 @@ CONF_APPLIANCES_OFF = "appliances_off"        # entity that is "on" while the zo
 # ---- v0.10: measured geometry and metered heat sources (absent keys: nothing changes) ----
 CONF_GEOMETRY = "geometry"                    # per zone: measured areas/volume (see geometry.py)
 CONF_HEAT_SOURCES = "heat_sources"            # per zone: [{entity, name, kw?, on_above?, off_below?}] (see heat_sources.py)
+CONF_EQUIPMENT = "equipment"                  # per zone (v0.10.2): rated heat-pump capacity and aux strip kW
 
 # ---- v0.8: pre-cool from a comfort schedule and arrivals (absent keys: nothing changes) ----
 CONF_CALIBRATION = "calibration_number"       # per zone: room sensor's offset entity (Cielo), auto-calibrated (v0.9.5)
@@ -157,6 +170,7 @@ BEACH_DEFAULTS = {
             CONF_SOLAR_PRIOR: {"e": 1.2, "s": 0.6, "w": 0.6, "n": 0.15},
             CONF_WALL: dict(BEACH_WALL),
             CONF_GEOMETRY: dict(BEACH_GEOMETRY_UPSTAIRS),
+            CONF_EQUIPMENT: dict(BEACH_EQUIPMENT_UPSTAIRS),
             CONF_HEAT_SOURCES: [
                 # Gas range: no meter; the kitchen air monitor's NOx index jumps with combustion.
                 {"entity": "sensor.home_air_quality_nox_index", "name": "Gas range",
@@ -185,6 +199,7 @@ BEACH_DEFAULTS = {
             CONF_WALL: dict(BEACH_WALL),
             CONF_SOLAR_PRIOR: {"e": 0.8, "s": 0.4, "w": 0.4, "n": 0.15},
             CONF_GEOMETRY: dict(BEACH_GEOMETRY_DOWNSTAIRS),
+            CONF_EQUIPMENT: dict(BEACH_EQUIPMENT_DOWNSTAIRS),
             CONF_HEAT_SOURCES: [
                 # Ventless heat-pump washer/dryer: nearly all its draw ends up as heat, and the
                 # laundry has a return but no supply, so it goes straight into this zone.

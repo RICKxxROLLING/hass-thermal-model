@@ -202,7 +202,7 @@ SENSORS: tuple[ThermalSensorDescription, ...] = (
         suggested_display_precision=0, entity_category=EntityCategory.DIAGNOSTIC,
         value=lambda z: (z.get("physics") or {}).get("ua_w_k"),
         attrs=lambda z: {k: v for k, v in (z.get("physics") or {}).items()
-                         if k in ("basis", "ua_btu_h_f", "geometry_ua_w_k", "learned_ua_w_k")},
+                         if k in ("basis", "ua_btu_h_f", "geometry_ua_w_k", "heat_capacity_kwh_f", "equipment")},
     ),
     ThermalSensorDescription(
         key="model_rmse", translation_key="model_rmse",

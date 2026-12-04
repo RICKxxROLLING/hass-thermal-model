@@ -59,7 +59,8 @@ from .const import (
     SCHEDULE_REFRESH_MINUTES,
 )
 from .precool import Target, block_intervals, decide, next_target
-from .const import CONF_GEOMETRY, CONF_HEAT_SOURCES, CONF_WALL
+from .const import CONF_EQUIPMENT, CONF_GEOMETRY, CONF_HEAT_SOURCES, CONF_WALL
+from .model import HP_KNOTS
 from . import geometry as geo
 from .heat_sources import all_metered, zone_kw
 from .setpoint_offset import OffsetLearner
@@ -213,7 +214,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             z.setdefault(CONF_POWER, (defaults.get(z[CONF_NAME]) or {}).get(CONF_POWER))
             # v0.8: entries made earlier pick up their profile's comfort blocks and pre-cool helper.
             for key in (CONF_COMFORT_BLOCKS, CONF_PRECOOL_TARGET, CONF_WALL, CONF_CALIBRATION,
-                        CONF_GEOMETRY, CONF_HEAT_SOURCES):
+                        CONF_GEOMETRY, CONF_HEAT_SOURCES, CONF_EQUIPMENT):
                 z.setdefault(key, (defaults.get(z[CONF_NAME]) or {}).get(key))
         self.cfg.setdefault(CONF_OCCUPANCY, self.defaults.get(CONF_OCCUPANCY))
         self.cfg.setdefault(CONF_DOORS_SCHEDULE, self.defaults.get(CONF_DOORS_SCHEDULE))
@@ -239,6 +240,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.room_toggles: dict[str, bool] = {}       # room name → marked in use (bedroom switches)
         self._offset_written: dict[str, float] = {}
         self._src_mem: dict[str, list[bool]] = {}    # v0.10: heat-source on/off (hysteresis)
+        self.gain_excited: dict[str, float] = {}     # v0.10.2: minutes with a heat source above 0.5 kW
+        self.fixes: list[str] = []                   # one-time data fixes already applied
         self.models: dict[str, ZoneModel] = {}
         for z in self.zones:
             prior = dict(ZONE_PRIORS.get(z[CONF_NAME], {}))
@@ -309,6 +312,19 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if "appliance" in model.extras and model.seed_unused("appliance"):
                 _LOGGER.info("%s: heat sources turned on, starting at %.2f °F/h per kW",
                              name, model.theta[model_idx("appliance")])
+        self.gain_excited = {n: float(v) for n, v in (data.get("gain_excited") or {}).items()}
+        self.fixes = list(data.get("fixes") or [])
+        if "v0.10.2-heat-source-reset" not in self.fixes:
+            # v0.10.0's first replay read the River 3 (no history yet) as 0 W while the PC ran,
+            # and a constant input taught the heat-source term nothing real: start it again.
+            for z in self.zones:
+                m = self.models.get(z[CONF_NAME])
+                if m is not None and z.get(CONF_HEAT_SOURCES) and "appliance" in m.extras:
+                    m.reset_feature("appliance")
+                    self.gain_excited[z[CONF_NAME]] = 0.0
+                    _LOGGER.info("%s: heat-source term restarted at %.2f °F/h per kW",
+                                 z[CONF_NAME], m.theta[model_idx("appliance")])
+            self.fixes.append("v0.10.2-heat-source-reset")
         self.backfilled_at = data.get("backfilled_at")
         self.backfill_summary = data.get("backfill_summary", {})
         self.scorecard.load_dict(data.get("scorecard"))
@@ -353,6 +369,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _store_data(self) -> dict[str, Any]:
         return {
             "models": {n: m.to_dict() for n, m in self.models.items()},
+            "gain_excited": self.gain_excited,
+            "fixes": self.fixes,
             "backfilled_at": self.backfilled_at,
             "backfill_summary": self.backfill_summary,
             "scorecard": self.scorecard.to_dict(),
@@ -607,35 +625,56 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return 1.0 if st is not None and st.state == "off" else 0.0
 
     @staticmethod
-    def _physics(z: dict[str, Any], model: ZoneModel, s: Sample) -> dict[str, Any]:
-        """Effective heat capacity and UA (v0.10): learned where a meter allows, else from geometry.
+    def _physics(z: dict[str, Any], model: ZoneModel, s: Sample, excited_min: float = 0.0) -> dict[str, Any]:
+        """Effective heat capacity and UA (v0.10.2).
 
-        The appliance coefficient is °F/h per kW, so with metered sources its inverse is the
-        zone's heat capacity, and envelope × capacity is its UA. A nominal source (the gas
-        range) also absorbs how wrong its nominal kW is, so it can't calibrate the capacity.
+        Watts need a known heat input. In order of trust:
+        1. the heat pump: rated capacity at each outdoor-temperature knot ÷ the learned
+           °F/h at that knot (each run is a known 7–10 kW);
+        2. the aux strip, when it has run enough: its rated kW ÷ the learned aux °F/h;
+        3. metered heat sources, only after ≥10 h with one above 0.5 kW;
+        else the geometry estimate. A learned value more than 3× from the geometry
+        estimate is shown in the attributes but not used.
         """
         geom = z[CONF_GEOMETRY]
+        eq = z.get(CONF_EQUIPMENT) or {}
         sources = z.get(CONF_HEAT_SOURCES) or []
-        i = model_idx("appliance")
-        learned_frac = max(0.0, min(1.0, 1.0 - model.P[i][i] / model.p_max[i])) if model.p_max[i] else 0.0
         c_geo, ua_geo = geo.heat_capacity_estimate(geom), geo.ua_estimate(geom)
         env = model.theta[model_idx("envelope")]
+        knots = [(k, model.theta[model_idx(f"hp_{int(k)}")], model.learned_fraction(f"hp_{int(k)}")) for k in HP_KNOTS]
+        c_hp, used = geo.capacity_from_heat_pump(knots, eq) if eq else (None, [])
+        aux_frac = model.learned_fraction("aux")
+        aux_rate = model.theta[model_idx("aux")]
+        c_aux = eq["aux_kw"] / aux_rate if eq.get("aux_kw") and aux_rate > 0.2 and aux_frac >= 0.5 else None
+        i = model_idx("appliance")
+        src_frac = model.learned_fraction("appliance")
         lp = geo.learned_physics(env, model.theta[i]) if sources else None
-        use_learned = bool(lp) and all_metered(sources) and learned_frac >= 0.5
-        c = lp[0] if use_learned else c_geo
-        ua = lp[1] if use_learned else (env * c_geo * geo.KW_PER_F_TO_W_PER_K if c_geo else None)
+        c_src = lp[0] if lp and all_metered(sources) and src_frac >= 0.5 and excited_min >= geo.GAIN_EXCITED_MIN else None
+        basis, c = "geometry estimate", c_geo
+        for name, val in (("heat pump rating", c_hp), ("aux strip rating", c_aux), ("metered heat sources", c_src)):
+            if geo.plausible(val, c_geo):
+                basis, c = name, val
+                break
+        ua = env * c * geo.KW_PER_F_TO_W_PER_K if c else None
+        r = lambda v, k: round(v * k, 1) if v else None
         return {
-            "heat_capacity_mj_k": round(c * geo.KWH_PER_F_TO_MJ_PER_K, 1) if c else None,
+            "heat_capacity_mj_k": r(c, geo.KWH_PER_F_TO_MJ_PER_K),
             "ua_w_k": round(ua, 0) if ua else None,
-            "basis": "learned from metered heat sources" if use_learned else "geometry estimate",
+            "basis": basis,
+            "heat_capacity_kwh_f": round(c, 3) if c else None,
             "heat_capacity_btu_f": round(c * geo.BTU_PER_KWH) if c else None,
             "ua_btu_h_f": round(ua / geo.KW_PER_F_TO_W_PER_K * geo.BTU_PER_KWH, 0) if ua else None,
-            "geometry_heat_capacity_mj_k": round(c_geo * geo.KWH_PER_F_TO_MJ_PER_K, 1) if c_geo else None,
+            "heat_pump_heat_capacity_mj_k": r(c_hp, geo.KWH_PER_F_TO_MJ_PER_K),
+            "heat_pump_knots": used,
+            "aux_heat_capacity_mj_k": r(c_aux, geo.KWH_PER_F_TO_MJ_PER_K),
+            "heat_source_heat_capacity_mj_k": r(c_src, geo.KWH_PER_F_TO_MJ_PER_K),
+            "geometry_heat_capacity_mj_k": r(c_geo, geo.KWH_PER_F_TO_MJ_PER_K),
             "geometry_ua_w_k": round(ua_geo, 0) if ua_geo else None,
-            "learned_heat_capacity_mj_k": round(lp[0] * geo.KWH_PER_F_TO_MJ_PER_K, 1) if lp else None,
-            "learned_ua_w_k": round(lp[1], 0) if lp else None,
+            "rated_capacity_now_kw": round(geo.hp_capacity_kw(eq, s.tout), 2) if eq and s.tout is not None and geo.hp_capacity_kw(eq, s.tout) else None,
+            "equipment": eq.get("name"),
             "gain_per_kw_f_h": round(model.theta[i], 3),
-            "gain_learned_fraction": round(learned_frac, 2),
+            "gain_learned_fraction": round(src_frac, 2),
+            "gain_excited_hours": round(excited_min / 60, 1),
             "heat_sources_kw": s.appliance if sources else None,
             "heat_sources": [src.get("name") or src.get("entity") for src in sources],
             "floor_m2": geom.get("floor_m2"), "volume_m3": geom.get("volume_m3"),
@@ -690,6 +729,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if w is not None and w.t_end > model.last_t:
                     model.update(w.tin, w.inputs, w.rate, w.weight)
                     model.last_t = w.t_end
+                    if (w.inputs.appliance or 0.0) >= 0.5:
+                        self.gain_excited[name] = self.gain_excited.get(name, 0.0) + LEARN_EVERY_MINUTES
                 err = replay_error(model, list(buf), 60)
                 if err is not None:
                     model.record_rmse(err)
@@ -1933,7 +1974,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 zo["wall"] = {"tau_in_h": model.wall[0], "tau_out_h": model.wall[1],
                               "heat_soak_per_h": round(model.theta[model_idx("mass")], 3)}
             if z.get(CONF_GEOMETRY):
-                zo["physics"] = self._physics(z, model, s)
+                zo["physics"] = self._physics(z, model, s, self.gain_excited.get(name, 0.0))
             zo["temp_in_60"] = temp_60.get(name)
             if not self.cooling_only:
                 zo["heat_rate"] = model.rate(s.tin, self._inputs_from_sample(s, hp=1.0, aux=0.0, cool=0.0))

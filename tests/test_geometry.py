@@ -92,3 +92,51 @@ def test_migration_makes_workshop_boundary_only() -> None:
     rooms = [r for z in new[CONF_ZONES] for r in z.get("rooms", []) if r["name"] == "Basement"]
     assert rooms and rooms[0]["weight_scale"] == 0.0 and rooms[0]["freeze_below"] == 45
     assert old != new                                        # input untouched
+
+
+# ---------------- v0.10.2: heat-pump ratings as the watt reference ----------------
+from custom_components.thermal_model.const import BEACH_EQUIPMENT_DOWNSTAIRS, BEACH_EQUIPMENT_UPSTAIRS
+
+
+def test_rated_capacity_curve() -> None:
+    eq = BEACH_EQUIPMENT_DOWNSTAIRS
+    assert geo.hp_capacity_kw(eq, 47) == pytest.approx(22800 / 3412.14)
+    assert geo.hp_capacity_kw(eq, 17) == pytest.approx(14400 / 3412.14)
+    mid = geo.hp_capacity_kw(eq, 32)
+    assert geo.hp_capacity_kw(eq, 17) < mid < geo.hp_capacity_kw(eq, 47)
+    assert geo.hp_capacity_kw(eq, 55) > geo.hp_capacity_kw(eq, 47)        # extrapolates upward
+    assert geo.hp_capacity_kw(BEACH_EQUIPMENT_UPSTAIRS, 0) >= 0.0
+
+
+def test_capacity_from_heat_pump_weights_learned_knots() -> None:
+    eq = BEACH_EQUIPMENT_UPSTAIRS
+    cap40 = geo.hp_capacity_kw(eq, 40)
+    cap55 = geo.hp_capacity_kw(eq, 55)
+    knots = [(10, 3.0, 0.0), (25, 0.0, 0.9), (40, cap40 / 1.5, 0.9), (55, cap55 / 1.5, 0.9), (70, 1.0, 1.0)]
+    c, used = geo.capacity_from_heat_pump(knots, eq)
+    assert c == pytest.approx(1.5)
+    assert [u['outdoor_f'] for u in used] == [40, 55]
+    # Beach as learned on 2026-12-04: one weak knot doesn't swing it
+    c_dn, _ = geo.capacity_from_heat_pump([(40, 1.27, 0.9), (55, 3.93, 0.9)], BEACH_EQUIPMENT_DOWNSTAIRS)
+    assert 2.2 < c_dn < 2.8
+    assert geo.capacity_from_heat_pump([(40, 5.0, 0.1)], eq)[0] is None
+
+
+def test_plausible_rejects_runaway_values() -> None:
+    c_geo = geo.heat_capacity_estimate(BEACH_GEOMETRY_DOWNSTAIRS)
+    assert geo.plausible(c_geo * 1.4, c_geo)
+    assert not geo.plausible(c_geo * 35, c_geo)          # the v0.10.0 Downstairs reading
+    assert not geo.plausible(None, c_geo)
+
+
+def test_reset_feature_and_learned_fraction() -> None:
+    m = ZoneModel(prior={"appliance": (0.8, 0.8)}, extras=("appliance",))
+    i = IDX["appliance"]
+    m.theta[i] = 0.024
+    m.P[i][i] = m.p_max[i] * 0.03
+    m.P[i][0] = m.P[0][i] = 1e-4
+    assert m.learned_fraction("appliance") == pytest.approx(0.97)
+    m.reset_feature("appliance")
+    assert m.theta[i] == pytest.approx(0.8)
+    assert m.learned_fraction("appliance") == 0.0
+    assert m.P[i][0] == 0.0

@@ -213,6 +213,23 @@ exterior wall, roof, and glass per facing split into open and shaded) and a
 - Config entry 1.2: the Beach workshop room ("Basement") is boundary-only (comfort weight 0,
   freeze guard kept); its sensor stays the Downstairs boundary.
 
+## Heat-pump ratings as the watt reference (v0.10.2)
+
+A zone's `equipment` block holds its heat pump's rated heating capacity at outdoor
+temperatures (AHRI points, e.g. 47 / 17 / 5 °F) and its aux strip's kW. Beach:
+Upstairs Carrier 25HCE436C300 (35,000 / 21,200 BTU/h), Downstairs Carrier 25SPA524A301
+with FT4BNXB24L, AHRI 213280173 (22,800 / 14,400 / 11,000 BTU/h); 10 kW strips on both.
+
+- **Effective heat capacity** is now, in order of trust: rated heat-pump kW ÷ the learned
+  °F/h at each well-learned outdoor-temperature knot (≤ 55 °F, weighted least-squares fit);
+  the aux strip's kW ÷ the learned aux °F/h once aux has run; metered heat sources only after
+  10 h with one above 0.5 kW; else the geometry estimate. Anything more than 3× from the
+  geometry estimate is shown in the attributes but not used. **UA** = envelope × that capacity.
+- The geometry UA cross-check now includes air leakage at 0.5 air changes per hour.
+- One-time fix: the heat-source term is restarted on zones with heat sources. v0.10.0's
+  first replay saw Riley's PC as 0 W (no River 3 history yet), and a constant load teaches
+  the term nothing, so its 0.02 °F/h per kW was not a measurement.
+
 ## Services
 - `thermal_model.predict`: `zone`, `target`, `mode` (heat / heat_aux / cool / off), optional `other_zones_mode` and `max_minutes`. Returns minutes with p10/p90.
 - `thermal_model.backfill`: replays N days of recorder history.
