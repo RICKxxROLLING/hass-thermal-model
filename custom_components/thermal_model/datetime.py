@@ -15,7 +15,8 @@ from .sensor import house_device
 
 
 async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddConfigEntryEntitiesCallback) -> None:
-    async_add_entities([FlightLands(entry.runtime_data)])
+    if entry.runtime_data.cfg.get("people"):
+        async_add_entities([FlightLands(entry.runtime_data)])
 
 
 class FlightLands(CoordinatorEntity[ThermalCoordinator], DateTimeEntity):

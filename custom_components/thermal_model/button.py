@@ -11,7 +11,8 @@ from .sensor import house_device
 
 
 async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddConfigEntryEntitiesCallback) -> None:
-    async_add_entities([ClearFlight(entry.runtime_data)])
+    if entry.runtime_data.cfg.get("people"):
+        async_add_entities([ClearFlight(entry.runtime_data)])
 
 
 class ClearFlight(ButtonEntity):

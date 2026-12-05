@@ -16,7 +16,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
-from .const import CONF_NAME, DOMAIN
+from .const import CONF_NAME, CONF_PEOPLE, CONF_PROFILE, DOMAIN, HOUSE_DEVICE_NAMES
 from .coordinator import ThermalCoordinator
 
 RATE_UNIT = "°F/h"
@@ -239,14 +239,14 @@ async def async_setup_entry(
          and not (desc.key in WALL_ONLY and coord.models[zone[CONF_NAME]].wall is None)
          and not (desc.key in OFFSET_ONLY and zone[CONF_NAME] not in coord.sp_offsets)
          and not (desc.key in GEOMETRY_ONLY and not zone.get("geometry"))]
-        + [ReturnHomeSensor(coord)]
+        + ([ReturnHomeSensor(coord)] if coord.cfg.get(CONF_PEOPLE) else [])
     )
 
 
 def house_device(coord: ThermalCoordinator) -> DeviceInfo:
     return DeviceInfo(
         identifiers={(DOMAIN, f"{coord.config_entry.entry_id}_house")},
-        name="Thermal model House",
+        name=HOUSE_DEVICE_NAMES.get(coord.cfg.get(CONF_PROFILE), "Thermal model House"),
         manufacturer="hass-thermal-model",
         model="Return-home planner",
     )

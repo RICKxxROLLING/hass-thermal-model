@@ -68,17 +68,27 @@ RECAL_SCHEMA = vol.Schema({
 ROOMS_SCHEMA = vol.Schema({vol.Optional("rooms"): vol.All(cv.ensure_list, [cv.string])})
 
 
-def _coordinator(hass: HomeAssistant) -> ThermalCoordinator:
+def _coordinators(hass: HomeAssistant) -> list[ThermalCoordinator]:
     entries = [e for e in hass.config_entries.async_loaded_entries(DOMAIN)]
     if not entries:
         raise HomeAssistantError("Thermal Model is not loaded")
-    return entries[0].runtime_data
+    return [e.runtime_data for e in entries]
+
+
+def _coordinator(hass: HomeAssistant, zone: str | None = None) -> ThermalCoordinator:
+    """The entry that has `zone` (v0.11: several entries can run side by side), else the first."""
+    coords = _coordinators(hass)
+    if zone is not None:
+        for c in coords:
+            if zone in c.models:
+                return c
+    return coords[0]
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     async def predict(call: ServiceCall) -> ServiceResponse:
-        coord = _coordinator(hass)
         zone = call.data["zone"]
+        coord = _coordinator(hass, zone)
         if zone not in coord.models:
             raise ServiceValidationError(f"Unknown zone {zone}; known: {', '.join(coord.models)}")
         try:
@@ -90,11 +100,14 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             raise HomeAssistantError(str(err)) from err
 
     async def backfill(call: ServiceCall) -> ServiceResponse:
-        return await _coordinator(hass).async_backfill(call.data["days"])
+        out: dict = {}
+        for coord in _coordinators(hass):
+            out.update(await coord.async_backfill(call.data["days"]))
+        return out
 
     async def reset(call: ServiceCall) -> None:
-        coord = _coordinator(hass)
         zone = call.data["zone"]
+        coord = _coordinator(hass, zone)
         if zone not in coord.models:
             raise ServiceValidationError(f"Unknown zone {zone}")
         coord.reset_zone(zone)
@@ -108,8 +121,8 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     hass.services.async_register(DOMAIN, "reset_zone", reset, RESET_SCHEMA)
 
     async def recalibrated(call: ServiceCall) -> ServiceResponse:
-        coord = _coordinator(hass)
         zone = call.data["zone"]
+        coord = _coordinator(hass, zone)
         if zone not in coord.models:
             raise ServiceValidationError(f"Unknown zone {zone}")
         at = call.data.get("at")
