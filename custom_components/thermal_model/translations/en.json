@@ -170,6 +170,9 @@
       },
       "cooling_ready": {
         "name": "Ready to take over cooling"
+      },
+      "windows_open": {
+        "name": "Windows open (estimated)"
       }
     },
     "text": {
@@ -279,7 +282,8 @@
     "profile": {
       "options": {
         "beach": "Beach (Corolla, NC)",
-        "figtree_cottage": "Figtree Cottage (Nevis)"
+        "figtree_cottage": "Figtree Cottage (Nevis)",
+        "figtree_main_house": "Figtree Main House (Nevis, shadow only)"
       }
     }
   }

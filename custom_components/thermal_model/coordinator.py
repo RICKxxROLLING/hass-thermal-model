@@ -5,6 +5,9 @@ states and publishes predictions. When Riley switches heating or cooling to
 live, it takes over two existing decisions through the schedule's own helpers:
 turning on `input_boolean.hvac_<floor>_recovering` and lifting/re-arming
 `input_boolean.hvac_<floor>_away` for a return (see control.py).
+
+A shadow-only entry (v0.11, the Figtree main house) can never write anything: every
+service call goes through `_call`, which lets only read-only services through.
 """
 
 from __future__ import annotations
@@ -59,6 +62,8 @@ from .const import (
     SCHEDULE_REFRESH_MINUTES,
 )
 from .precool import Target, block_intervals, decide, next_target
+from .const import CONF_HISTORY_START, CONF_OUTDOOR_HUMIDITY, CONF_PLAN_AS_OCCUPIED, CONF_SHADOW_ONLY, CONF_WINDOWS
+from .openings import WindowEstimator
 from .const import CONF_EQUIPMENT, CONF_GEOMETRY, CONF_HEAT_SOURCES, CONF_WALL
 from .model import HP_KNOTS
 from . import geometry as geo
@@ -75,6 +80,22 @@ from .eta import Eta, Flight, Person, apply_tracking, flights_from_events, haver
 from .forecast import Forecast, hour_of
 from .model import IDX as _MODEL_IDX
 from .model import Inputs, Setpoint, ZoneModel, joint_simulate, joint_time_to, thermostat_path
+
+
+# The only services a shadow-only entry may call: they read and change nothing.
+READ_ONLY_SERVICES = frozenset({("weather", "get_forecasts"), ("schedule", "get_schedule"),
+                                ("calendar", "get_events")})
+
+
+def occupancy_on(eid: str | dict, st: State | None) -> bool:
+    """One occupancy source: person/device_tracker home, a {"entity", "states"} match, else "on"."""
+    if st is None:
+        return False
+    if isinstance(eid, dict):
+        return st.state in (eid.get("states") or [])
+    if eid.split(".")[0] in ("person", "device_tracker"):
+        return st.state == "home"
+    return st.state == "on"
 
 
 def model_idx(name: str) -> int:
@@ -205,6 +226,11 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.cfg.setdefault(key, self.defaults[key])
         self.cooling_only = bool(self.cfg.get(CONF_COOLING_ONLY))
         self.modes: tuple[str, ...] = ("cool",) if self.cooling_only else ("heat", "cool")
+        # v0.11: shadow-only entries never get live-control switches and never write.
+        self.shadow_only = bool(self.cfg.get(CONF_SHADOW_ONLY))
+        self.live_modes: tuple[str, ...] = () if self.shadow_only else self.modes
+        self.plan_as_occupied = self.shadow_only and bool(self.cfg.get(CONF_PLAN_AS_OCCUPIED))
+        self.blocked_writes: list[dict[str, Any]] = []
         self.window_minutes = int(self.cfg.get(CONF_WINDOW_MINUTES) or WINDOW_MINUTES)
         self.weather_sources: dict[str, str | None] = {}   # input → entity actually used
         self.zones: list[dict[str, Any]] = [dict(z) for z in self.cfg[CONF_ZONES]]
@@ -214,7 +240,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             z.setdefault(CONF_POWER, (defaults.get(z[CONF_NAME]) or {}).get(CONF_POWER))
             # v0.8: entries made earlier pick up their profile's comfort blocks and pre-cool helper.
             for key in (CONF_COMFORT_BLOCKS, CONF_PRECOOL_TARGET, CONF_WALL, CONF_CALIBRATION,
-                        CONF_GEOMETRY, CONF_HEAT_SOURCES, CONF_EQUIPMENT):
+                        CONF_GEOMETRY, CONF_HEAT_SOURCES, CONF_EQUIPMENT, CONF_WINDOWS, CONF_HISTORY_START):
                 z.setdefault(key, (defaults.get(z[CONF_NAME]) or {}).get(key))
         self.cfg.setdefault(CONF_OCCUPANCY, self.defaults.get(CONF_OCCUPANCY))
         self.cfg.setdefault(CONF_DOORS_SCHEDULE, self.defaults.get(CONF_DOORS_SCHEDULE))
@@ -266,7 +292,15 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             z[CONF_NAME]: OffsetLearner() for z in self.zones if z.get(CONF_STAGE_SOURCE) == STAGE_COMMANDED}
         # v0.9.5: room-sensor auto-calibration (zones with a calibration entity and an offset learner)
         self.cal_zones = [z[CONF_NAME] for z in self.zones
-                          if z.get(CONF_CALIBRATION) and z[CONF_NAME] in self.sp_offsets]
+                          if z.get(CONF_CALIBRATION) and z[CONF_NAME] in self.sp_offsets and not self.shadow_only]
+        # v0.11: estimated window state for zones without window sensors
+        self.windows: dict[str, WindowEstimator] = {
+            z[CONF_NAME]: WindowEstimator.from_config(z[CONF_WINDOWS]) for z in self.zones if z.get(CONF_WINDOWS)}
+        self.history_start: dict[str, float] = {}
+        for z in self.zones:
+            hs = dt_util.parse_datetime(str(z[CONF_HISTORY_START])) if z.get(CONF_HISTORY_START) else None
+            if hs is not None:
+                self.history_start[z[CONF_NAME]] = hs.timestamp()
         self.autocal: dict[str, bool] = {n: True for n in self.cal_zones}
         self.cal: dict[str, dict[str, Any]] = {n: {} for n in self.cal_zones}  # known, pending, last_change, count_at
         self._walls_at: dict[str, float] = {}
@@ -338,6 +372,11 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.power[name].load_dict(pd)
         self.base_load.load_dict(data.get("base_load"))
         self.live.update({k: bool(v) for k, v in (data.get("live") or {}).items() if k in self.live})
+        if self.shadow_only:
+            self.live = {"heat": False, "cool": False}
+        for n, wd in (data.get("windows") or {}).items():
+            if n in self.windows:
+                self.windows[n].load_dict(wd)
         self.released_away = dict(data.get("released_away") or {})
         self.control_log = list(data.get("control_log") or [])[-20:]
         self.room_toggles = {k: bool(v) for k, v in (data.get("room_toggles") or {}).items()}
@@ -393,6 +432,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                       if w is not None and n in self._walls_at},
             "param_history": self.param_history,
             "param_history_rebuilt": self.param_history_rebuilt,
+            "windows": {n: w.to_dict() for n, w in self.windows.items()},
         }
 
     async def async_save(self) -> None:
@@ -457,7 +497,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if (lo is not None and new < lo) or (hi is not None and new > hi):
                 continue
             try:
-                await self.hass.services.async_call("number", "set_value", {"entity_id": eid, "value": new},
+                await self._call("number", "set_value", {"entity_id": eid, "value": new},
                                                     blocking=True)
             except HomeAssistantError as err:
                 _LOGGER.warning("thermal_model calibration of %s failed: %s", name, err)
@@ -567,6 +607,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             for e in (self.cfg.get(CONF_OPENINGS) or [])
         )
         door = self._door(self._state(self.cfg.get(CONF_DOORS_CLOSED)))
+        rh_out = self._weather(CONF_OUTDOOR_HUMIDITY) if self.windows else None
         out: dict[str, Sample] = {}
         for z in self.zones:
             name = z[CONF_NAME]
@@ -582,17 +623,33 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 tins[name], self.cooling_only, self._offset(name, ctl, tins[name], now.timestamp()),
             )
             others = [v for n, v in tins.items() if n != name and v is not None]
+            rh = self._value(z.get(CONF_HUMIDITY))
+            win_open = self._window_open(name, z, self.windows.get(name), now.timestamp(), hour, ctl,
+                                         tins[name], tout, rh, rh_out, self._state)
             out[name] = Sample(
                 t=now.timestamp(), tin=tins[name], tout=tout, wind=wind,
                 tother=sum(others) / len(others) if others else None,
                 tbound=self._value(z.get(CONF_BOUNDARY)),
                 solar=solar, hp=hp, aux=aux, cool=cool,
-                rh=self._value(z.get(CONF_HUMIDITY)), hour=hour, aux_known=aux_known,
-                excluded=opened or not known,
+                rh=rh, hour=hour, aux_known=aux_known,
+                excluded=opened or not known or win_open,
                 door=door, appliance=self._gain_input(z, self._state, self._src_mem),
                 active=active, twall=w,
             )
         return out
+
+    @staticmethod
+    def _window_open(name: str, z: dict[str, Any], est: WindowEstimator | None, t: float, hour: float,
+                     ctl: State | None, tin: float | None, tout: float | None, rh: float | None,
+                     rh_out: float | None, get_state) -> bool:
+        """Step the zone's window estimate (v0.11). False for zones without one."""
+        if est is None:
+            return False
+        unit_off = None
+        if ctl is not None and ctl.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            unit_off = ctl.state == "off"
+        ov = get_state((z.get(CONF_WINDOWS) or {}).get("override"))
+        return est.update(t, hour, unit_off, tin, tout, rh, rh_out, override=ov is not None and ov.state == "on")
 
     def _weather(self, key: str) -> float | None:
         """A weather input from its primary entity, or its backup when the primary is out.
@@ -750,7 +807,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                    or not self.schedules):
             await self._refresh_schedules()
         self.flights = self._current_flights()
-        await self._request_fr24_tracking()
+        if not self.shadow_only:
+            await self._request_fr24_tracking()
         self.eta = self._house_eta()
 
         no_sched = not self.schedule and self._tick <= 15   # block sensors may load after us
@@ -995,10 +1053,22 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self.async_request_refresh()
 
     async def async_set_live(self, mode: str, on: bool) -> None:
+        if self.shadow_only and on:
+            raise HomeAssistantError("This thermal model entry is shadow-only: it never takes control")
         self.live[mode] = on
         self._log("live" if on else "shadow", None, f"{mode}ing switched {'live' if on else 'to shadow'}")
         await self.async_save()
         self.async_update_listeners()
+
+    async def _call(self, domain: str, service: str, data: dict[str, Any], **kwargs: Any) -> Any:
+        """Every service call goes through here. A shadow-only entry may only read."""
+        if self.shadow_only and (domain, service) not in READ_ONLY_SERVICES:
+            self.blocked_writes.append({"at": dt_util.now().isoformat(), "service": f"{domain}.{service}",
+                                        "entity_id": data.get("entity_id")})
+            self.blocked_writes = self.blocked_writes[-10:]
+            _LOGGER.debug("thermal_model shadow-only: refused %s.%s %s", domain, service, data)
+            return None
+        return await self.hass.services.async_call(domain, service, data, **kwargs)
 
     def _log(self, action: str, zone: str | None, why: str) -> None:
         self.control_log.append({"at": dt_util.now().isoformat(), "action": action, "zone": zone, "why": why})
@@ -1049,14 +1119,14 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                        "decision_now": decision, "released_away_for": self.released_away.get(name)}
             try:
                 if should_start_recovery(zi, decision) and zs:
-                    await self.hass.services.async_call(
+                    await self._call(
                         "input_boolean", "turn_on", {"entity_id": OLD_RECOVERING.format(key=key)})
                     self._log("start_recovery", name,
                               f"{zi.direction} for {nb.get('next_block')} ({cp.get('status') and 'solar-aware' or 'p90 lead'})")
                     control["last_action"] = "start_recovery"
                 eta_ts = dt_util.parse_datetime(ret["eta"]).timestamp() if ret.get("eta") else None
                 if should_release_away(zi, bool(ret.get("would_start")), someone_home) and eta_ts:
-                    await self.hass.services.async_call(
+                    await self._call(
                         "input_boolean", "turn_off", {"entity_id": SCHED_AWAY.format(key=key)})
                     self.released_away[name] = eta_ts
                     self._log("release_away", name, f"{ret.get('who')} due {ret.get('eta')} via {ret.get('source')}")
@@ -1064,7 +1134,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 elif someone_home and name in self.released_away:
                     self.released_away.pop(name, None)
                 elif should_rearm_away(self.released_away.get(name), now, someone_home, away):
-                    await self.hass.services.async_call(
+                    await self._call(
                         "input_boolean", "turn_on", {"entity_id": SCHED_AWAY.format(key=key)})
                     self.released_away.pop(name, None)
                     self._log("rearm_away", name, "nobody arrived within 90 min of the ETA")
@@ -1113,7 +1183,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         last = self._offset_written.get(eid, 0.0)
         if active and time.monotonic() - last < PRIORITY_MIN_WRITE_MINUTES * 60:
             return
-        await self.hass.services.async_call("input_number", "set_value", {"entity_id": eid, "value": want})
+        await self._call("input_number", "set_value", {"entity_id": eid, "value": want})
         self._offset_written[eid] = time.monotonic()
         self._log("priority_offset", z[CONF_NAME], f"{current:+.1f}° → {want:+.1f}° "
                   f"({(zo.get('priority') or {}).get('regime')})")
@@ -1135,7 +1205,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         last = self._offset_written.get(eid, 0.0)
         if want != 0.0 and time.monotonic() - last < PRIORITY_MIN_WRITE_MINUTES * 60:
             return
-        await self.hass.services.async_call("input_number", "set_value", {"entity_id": eid, "value": want})
+        await self._call("input_number", "set_value", {"entity_id": eid, "value": want})
         self._offset_written[eid] = time.monotonic()
         self._log("setback", z[CONF_NAME], f"{current:+.1f}° → {want:+.1f}° "
                   f"(setback {ret.get('setback')} vs limit {ret.get('setback_limit')}, "
@@ -1243,7 +1313,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not entity or self.hass.states.get(entity) is None:
             return
         try:
-            resp = await self.hass.services.async_call(
+            resp = await self._call(
                 "weather", "get_forecasts", {"entity_id": entity, "type": "hourly"},
                 blocking=True, return_response=True,
             )
@@ -1263,7 +1333,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.calendar_flights = []
             return
         try:
-            resp = await self.hass.services.async_call(
+            resp = await self._call(
                 "calendar", "get_events",
                 {"entity_id": cals, "start_date_time": (dt_util.now() - timedelta(hours=12)).isoformat(),
                  "end_date_time": (dt_util.now() + timedelta(hours=CALENDAR_LOOKAHEAD_HOURS)).isoformat()},
@@ -1304,7 +1374,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
             self._fr24_requested[f.number] = now
             try:
-                await self.hass.services.async_call(
+                await self._call(
                     "text", "set_value", {"entity_id": FR24_ADD, "value": f.number}, blocking=True)
             except (HomeAssistantError, ValueError) as err:
                 _LOGGER.debug("Flightradar24 track request failed: %s", err)
@@ -1767,7 +1837,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not ids:
             return
         try:
-            resp = await self.hass.services.async_call(
+            resp = await self._call(
                 "schedule", "get_schedule", {"entity_id": ids}, blocking=True, return_response=True)
         except (HomeAssistantError, ValueError) as err:
             _LOGGER.debug("schedule.get_schedule failed: %s", err)
@@ -1777,13 +1847,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _occupied(self) -> bool:
         for eid in self.cfg.get(CONF_OCCUPANCY) or []:
-            st = self._state(eid)
-            if st is None:
-                continue
-            if eid.split(".")[0] in ("person", "device_tracker"):
-                if st.state == "home":
-                    return True
-            elif st.state == "on":
+            ent = eid.get("entity") if isinstance(eid, dict) else eid
+            if occupancy_on(eid, self._state(ent)):
                 return True
         return False
 
@@ -1803,7 +1868,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         now_dt = dt_util.utcnow()
         now = now_dt.timestamp()
         occupied = self._occupied()
-        eta = None if occupied else (self.eta.eta if self.eta and not self.eta.home else None)
+        # Shadow learning (v0.11): plan every night's block as if someone were home.
+        plan_occ = occupied or self.plan_as_occupied
+        eta = None if plan_occ else (self.eta.eta if self.eta and not self.eta.home else None)
 
         def iso(ts: float | None) -> str | None:
             return datetime.fromtimestamp(ts, tz=dt_util.UTC).isoformat() if ts else None
@@ -1811,7 +1878,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         targets: dict[str, Target | None] = {}
         for z in self.zones:
             if z[CONF_NAME] in self.precool_zones:
-                targets[z[CONF_NAME]] = next_target(self._zone_blocks(z, now_dt), now, occupied, eta)
+                targets[z[CONF_NAME]] = next_target(self._zone_blocks(z, now_dt), now, plan_occ, eta)
         stages = {}
         for n, t in targets.items():
             need = (tins.get(n) - t.setpoint) if (t is not None and tins.get(n) is not None) else 0
@@ -1822,7 +1889,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             tin = tins.get(name)
             act = self.precool_active.get(name)
             plan: dict[str, Any] = {
-                "occupied": occupied, "eta": iso(eta), "who": None if occupied else self.eta.who,
+                "occupied": occupied, "planned_as_occupied": plan_occ and not occupied,
+                "eta": iso(eta), "who": None if plan_occ else self.eta.who,
                 "active": act is not None, "active_since": iso(act["since"]) if act else None,
                 "status": "no target" if tgt is None else "planned",
             }
@@ -1841,7 +1909,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     plan.update(lead=0, lead_p90=0)
             d = decide(now, tgt, tin, lead90 if (tgt is not None and tin is not None and tin - tgt.setpoint > 0.2)
                        else (0 if tgt is not None else None),
-                       occupied, act["since"] if act else None, act["at"] if act else None)
+                       plan_occ, act["since"] if act else None, act["at"] if act else None)
             plan.update(start_at=iso(d.start_at), would_start=d.would_start, hold=d.hold,
                         release=d.release_reason)
             zo = out.setdefault(name, {})
@@ -1898,7 +1966,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 cur = _num(st.state) or 0.0
                 if abs(cur - want) >= 0.25:
                     try:
-                        await self.hass.services.async_call("input_number", "set_value",
+                        await self._call("input_number", "set_value",
                                                             {"entity_id": eid, "value": want})
                     except HomeAssistantError as err:
                         _LOGGER.warning("thermal_model pre-cool helper write failed for %s: %s", name, err)
@@ -2106,6 +2174,8 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "backfill_summary": self.backfill_summary,
             "forecast": fc is not None,
             "weather_sources": dict(self.weather_sources),
+            "shadow_only": self.shadow_only,
+            "blocked_writes": list(self.blocked_writes),
             "schedule": {k: v for k, v in sched.items() if k != "zones"},
         }
         return out
@@ -2217,6 +2287,11 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if z.get(key):
                     ids.add(z[key])
             ids.update(src["entity"] for src in (z.get(CONF_HEAT_SOURCES) or []) if src.get("entity"))
+            if (z.get(CONF_WINDOWS) or {}).get("override"):
+                ids.add(z[CONF_WINDOWS]["override"])
+        if self.windows:
+            ids.update(e for e in (self.cfg.get(CONF_OUTDOOR_HUMIDITY),
+                                   self.cfg.get(CONF_OUTDOOR_HUMIDITY + BACKUP_SUFFIX)) if e)
         return await get_instance(self.hass).async_add_executor_job(
             lambda: history.get_significant_states(
                 self.hass, start, end, list(ids), None,
@@ -2300,6 +2375,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         rwall: dict[str, tuple[float | None, float | None]] = {z[CONF_NAME]: (None, None) for z in self.zones}
         src_mem: dict[str, list[bool]] = {}
         roff = {n: OffsetLearner() for n in self.sp_offsets}
+        rwin = {n: WindowEstimator.from_config(next(z for z in self.zones if z[CONF_NAME] == n).get(CONF_WINDOWS))
+                for n in self.windows}
+        win_minutes = {n: 0 for n in rwin}
         counts = {z[CONF_NAME]: {"windows": 0, "rejected_before": models[z[CONF_NAME]].rejected}
                   for z in self.zones}
         t = start.replace(second=0, microsecond=0)
@@ -2324,6 +2402,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 break
                 tins[z[CONF_NAME]] = tin
             door = self._door(get(self.cfg.get(CONF_DOORS_CLOSED), t))
+            rh_out = weather(CONF_OUTDOOR_HUMIDITY, t) if rwin else None
             for z in self.zones:
                 name = z[CONF_NAME]
                 rctl = get(z.get(CONF_CONTROL_CLIMATE), t)
@@ -2334,12 +2413,18 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 others = [v for n, v in tins.items() if n != name and v is not None]
                 tins[name] = self._corrected(name, t.timestamp(), tins[name])
                 rwall[name] = self._step_wall(models[name], *rwall[name], t.timestamp(), tins[name], tout)
+                rh = val(z.get(CONF_HUMIDITY), t)
+                win_open = self._window_open(name, z, rwin.get(name), t.timestamp(), hour, rctl,
+                                             tins[name], tout, rh, rh_out, lambda e: get(e, t))
+                if win_open:
+                    win_minutes[name] += 1
+                too_early = t.timestamp() < self.history_start.get(name, 0.0)
                 bufs[name].append(Sample(
                     t=t.timestamp(), tin=tins[name], tout=tout, wind=wind,
                     tother=sum(others) / len(others) if others else None,
                     tbound=val(z.get(CONF_BOUNDARY), t), solar=solar,
-                    hp=hp, aux=aux, cool=cool, rh=val(z.get(CONF_HUMIDITY), t),
-                    hour=hour, aux_known=aux_known, excluded=not known,
+                    hp=hp, aux=aux, cool=cool, rh=rh,
+                    hour=hour, aux_known=aux_known, excluded=not known or win_open or too_early,
                     door=door, appliance=self._gain_input(z, lambda e: get(e, t), src_mem),
                     active=active, twall=rwall[name][0],
                 ))
@@ -2370,6 +2455,7 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "windows_learned": c["windows"],
                 "rejected": models[name].rejected - c["rejected_before"],
                 "rmse_1h": round(models[name].rmse_1h, 3) if models[name].rmse_1h else None,
+                **({"window_open_hours": round(win_minutes[name] / 60, 1)} if name in win_minutes else {}),
             }
             for name, c in counts.items()
         } | {"days": round((end - start).total_seconds() / 86400, 1)}

@@ -230,6 +230,37 @@ with FT4BNXB24L, AHRI 213280173 (22,800 / 14,400 / 11,000 BTU/h); 10 kW strips o
   first replay saw Riley's PC as 0 W (no River 3 history yet), and a constant load teaches
   the term nothing, so its 0.02 °F/h per kW was not a measurement.
 
+## Figtree Main House profile (v0.11.0, shadow only)
+
+A third profile, **Figtree Main House**, runs as its own entry beside the Figtree Cottage entry
+(Beach and Figtree Cottage keep the original single-entry ID; other profiles get their own, so
+the services now find the entry by zone name and `backfill` runs on every entry).
+
+- **Zones:** **Main Primary** (`climate.primary_bedroom`) and **Main Guest** (`climate.guest_bedroom`):
+  2-ton inverter mini-splits behind Cielo (commanded stage), cooling only, block walls (wall node),
+  strong east/west solar priors for the uninsulated vaulted roof, weak coupling between the rooms.
+- **Shadow only, enforced:** `shadow_only` entries have no *Model controls cooling* switch, no
+  *Model in control* sensors, no auto-calibration and no pre-cool helper, and refuse to go live.
+  Every service call the coordinator makes goes through one guard that only lets read-only
+  services through (`weather.get_forecasts`, `schedule.get_schedule`, `calendar.get_events`);
+  anything else is dropped and listed under `blocked_writes` in the model-ready sensor's metadata.
+- **Nightly start prediction:** the night block is `schedule.bedroom_night_hours` (21:00) at
+  `input_number.bedroom_comfort_setpoint`. With `plan_as_occupied` the block is planned every day,
+  even with the house empty, so `sensor.thermal_model_main_<zone>_pre_cool_start` shows each
+  night when cooling would have to start (`planned_as_occupied: true`). Occupancy itself follows
+  `input_select.home_mode` (Home, Sleep, Guest, Entertaining, Cleaning).
+- **Estimated windows** (`binary_sensor.thermal_model_main_<zone>_windows_open_estimated`): no window
+  sensors, so a room counts as open when, between 07:00 and 21:00, its unit is off and the room's
+  temperature (±3 °F) and humidity (±8 % RH) have tracked the outdoors for 30 minutes. It closes
+  once the unit runs and the room separates for 30 minutes, or nothing has tracked for 3 hours.
+  `input_boolean.<room>_windows_open` forces it open. Open minutes are kept out of learning,
+  live and in history replays (`window_open_hours` in the backfill summary).
+- **History start** (`history_start`, per zone): Primary history before 2026-12-01 21:15 AST is
+  skipped, when its Cielo reading was frozen at 74 °F.
+
+Not in this release: solar-surplus and battery-aware start choice (no Sol-Ark inputs yet), the
+close-up alert, and any hand-off to `script.bedroom_climate_room_step`.
+
 ## Services
 - `thermal_model.predict`: `zone`, `target`, `mode` (heat / heat_aux / cool / off), optional `other_zones_mode` and `max_minutes`. Returns minutes with p10/p90.
 - `thermal_model.backfill`: replays N days of recorder history.

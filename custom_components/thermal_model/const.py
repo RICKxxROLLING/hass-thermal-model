@@ -1,4 +1,4 @@
-"""Constants and per-property profiles (Beach, Figtree Cottage) for the Thermal Model integration."""
+"""Constants and per-property profiles (Beach, Figtree Cottage, Figtree Main House) for the Thermal Model integration."""
 
 from __future__ import annotations
 
@@ -55,6 +55,20 @@ CONF_ROOMS = "rooms"                          # [{name, temperature, occupancy, 
 CONF_PROFILE = "profile"                      # "beach" (default) / "figtree_cottage"
 PROFILE_BEACH = "beach"
 PROFILE_FIGTREE_COTTAGE = "figtree_cottage"
+PROFILE_FIGTREE_MAIN_HOUSE = "figtree_main_house"
+# ---- v0.11: shadow-only entries, estimated window state (absent keys: nothing changes) ----
+# A shadow-only entry predicts and logs and can never write to Home Assistant: no live-control
+# switches, no auto-calibration, no pre-cool helper, no Flightradar24 requests. Every service
+# call the coordinator makes goes through one guard that refuses them.
+CONF_SHADOW_ONLY = "shadow_only"
+# Plan the comfort blocks as if someone were home, so the nightly start time is predicted
+# (and can be checked) every day while the house is empty. Only honoured on shadow-only entries.
+CONF_PLAN_AS_OCCUPIED = "plan_as_occupied"
+# Per zone: estimate whether the room's windows are open (see openings.py). Open minutes are
+# kept out of learning. {"override": input_boolean (on = open), "tolerance_f", "tolerance_rh"}
+CONF_WINDOWS = "windows"
+# Per zone: ISO time; history before it is not learned from (e.g. a sensor that was frozen).
+CONF_HISTORY_START = "history_start"
 # 11–12 in stone/concrete walls. Fitted on 2026-12-02 Kitchen data (cool-down and rebound,
 # 14 h free run): a wall node cut the simulation error from 0.38 to 0.14 °F; any tau_in of
 # 6–16 h fit about equally, tau_out ≥ 20 h; heat soak ≈ 0.27 /h.
@@ -307,7 +321,101 @@ FIGTREE_COTTAGE_DEFAULTS = {
     ],
 }
 
-PROFILES = {PROFILE_BEACH: BEACH_DEFAULTS, PROFILE_FIGTREE_COTTAGE: FIGTREE_COTTAGE_DEFAULTS}
+# Figtree Main House (Nevis), v0.11, shadow only. Two bedrooms, each its own zone, each with a
+# 2-ton inverter mini-split behind a Cielo (IR), on Sol-Ark solar + battery. ~10 in concrete
+# block walls; uninsulated vaulted wood roof under standing-seam metal, ridge north–south, so
+# the slopes face east and west and the west slope heats the rooms in the afternoon. Casement
+# windows are opened by day with the unit switched off by hand; when a unit runs its room is
+# shut off from the rest of the house. Master (~235 ft²): south end of the bedroom wing, east and
+# west windows, glass French door south onto a covered porch. Guest (~215 ft²): middle of the
+# wing, east and west windows. Users: Steve and Heather; occupancy follows the home-mode select.
+FIGTREE_MAIN_HOUSE_DEFAULTS = {
+    CONF_PROFILE: PROFILE_FIGTREE_MAIN_HOUSE,
+    CONF_SHADOW_ONLY: True,
+    CONF_PLAN_AS_OCCUPIED: True,
+    CONF_COOLING_ONLY: True,
+    CONF_WINDOW_MINUTES: 40,
+    CONF_SCORECARD_MIN_GAP: 2.0,
+    CONF_OUTDOOR_TEMP: "sensor.weather_station_temperature",
+    CONF_OUTDOOR_HUMIDITY: "sensor.weather_station_humidity",
+    CONF_WIND: "sensor.weather_station_wind_speed_average",
+    CONF_IRRADIANCE: "sensor.weather_station_irradiance",
+    CONF_OUTDOOR_TEMP_BACKUP: "sensor.outdoor_temperature_failover",
+    CONF_OUTDOOR_HUMIDITY_BACKUP: "sensor.outdoor_humidity_failover",
+    CONF_WIND_BACKUP: "sensor.isaintth45_wind_speed",
+    CONF_IRRADIANCE_BACKUP: "sensor.isaintge361_solar_radiation",
+    CONF_FORECAST: "weather.forecast_home",
+    CONF_OPENINGS: [],
+    CONF_DOORS_CLOSED: None,
+    CONF_OCCUPANCY: [{"entity": "input_select.home_mode",
+                      "states": ["Home", "Sleep", "Guest", "Entertaining", "Cleaning"]}],
+    CONF_PEOPLE: [],
+    CONF_AIRPORT_DRIVE: None,
+    CONF_AIRPORT_DRIVE_MINUTES: 45,
+    CONF_FLIGHT_CALENDARS: [],
+    CONF_AIRPORTS: ["SKB", "TKPK", "ST KITTS", "BASSETERRE"],
+    CONF_LANDING_BUFFER: 30,
+    CONF_HOUSE_LOAD: None,
+    CONF_PV_FORECAST: [],
+    CONF_IMPORT_RATE: None,
+    CONF_EXPORT_RATE: None,
+    CONF_CO2: None,
+    CONF_ZONES: [
+        {
+            CONF_NAME: "Main Primary",
+            CONF_SCHEDULE_KEY: "main_primary",
+            CONF_CONTROL_CLIMATE: "climate.primary_bedroom",
+            CONF_EQUIPMENT_CLIMATE: None,
+            CONF_STAGE_SOURCE: STAGE_COMMANDED,
+            CONF_HUMIDITY: "sensor.primary_bedroom_humidity",
+            CONF_POWER: None,
+            CONF_BOUNDARY: None,
+            # East and west windows, west roof slope in the afternoon, French door behind the porch.
+            CONF_SOLAR_PRIOR: {"e": 0.6, "s": 0.3, "w": 1.0, "n": 0.1},
+            CONF_WALL: dict(COTTAGE_WALL),
+            CONF_ROOMS: [],
+            CONF_COMFORT_BLOCKS: [
+                {"schedule": "schedule.bedroom_night_hours", "setpoint": "input_number.bedroom_comfort_setpoint"},
+            ],
+            CONF_WINDOWS: {"override": "input_boolean.primary_bedroom_windows_open"},
+            # The Primary Cielo's reading was frozen at 74 °F until the evening of 2026-12-01.
+            CONF_HISTORY_START: "2026-12-02T01:15:00+00:00",
+        },
+        {
+            CONF_NAME: "Main Guest",
+            CONF_SCHEDULE_KEY: "main_guest",
+            CONF_CONTROL_CLIMATE: "climate.guest_bedroom",
+            CONF_EQUIPMENT_CLIMATE: None,
+            CONF_STAGE_SOURCE: STAGE_COMMANDED,
+            CONF_HUMIDITY: "sensor.guest_bedroom_humidity",
+            CONF_POWER: None,
+            CONF_BOUNDARY: None,
+            CONF_SOLAR_PRIOR: {"e": 0.6, "s": 0.05, "w": 0.9, "n": 0.05},
+            CONF_WALL: dict(COTTAGE_WALL),
+            CONF_ROOMS: [],
+            CONF_COMFORT_BLOCKS: [
+                {"schedule": "schedule.bedroom_night_hours", "setpoint": "input_number.bedroom_comfort_setpoint"},
+            ],
+            CONF_WINDOWS: {"override": "input_boolean.guest_bedroom_windows_open"},
+        },
+    ],
+}
+
+PROFILES = {PROFILE_BEACH: BEACH_DEFAULTS, PROFILE_FIGTREE_COTTAGE: FIGTREE_COTTAGE_DEFAULTS,
+            PROFILE_FIGTREE_MAIN_HOUSE: FIGTREE_MAIN_HOUSE_DEFAULTS}
+# Entry title and the house-level device name per profile. Beach and Figtree Cottage keep the
+# names (and so the entity IDs) they always had.
+PROFILE_TITLES = {PROFILE_BEACH: "Beach", PROFILE_FIGTREE_COTTAGE: "Figtree Cottage",
+                  PROFILE_FIGTREE_MAIN_HOUSE: "Figtree Main House"}
+HOUSE_DEVICE_NAMES = {PROFILE_FIGTREE_MAIN_HOUSE: "Thermal model Main House"}
+
+
+def entry_unique_id(profile: str | None) -> str:
+    """Beach and Figtree Cottage keep the original single-entry unique ID; other profiles get their own,
+    so a second property profile can run beside an existing entry on the same Home Assistant."""
+    if profile in (None, PROFILE_BEACH, PROFILE_FIGTREE_COTTAGE):
+        return DOMAIN
+    return f"{DOMAIN}_{profile}"
 
 
 def profile_defaults(cfg: dict) -> dict:
@@ -332,6 +440,15 @@ ZONE_PRIORS = {
                         "coupling_closed": (0.04, 0.05), "boundary": (0.0, 0.001),
                         "cool_75": (-6.0, 3.0), "cool_85": (-5.5, 3.0), "cool_95": (-5.0, 3.0),
                         "appliance": (0.0, 0.001), "mass": (0.27, 0.25)},
+    # Main house bedrooms: block walls like the cottage, but an uninsulated roof over a vaulted
+    # ceiling (faster envelope by day) and only weak coupling (separate rooms off a corridor).
+    # 2 tons on ~230 ft² each.
+    "Main Primary": {"envelope": (0.10, 0.08), "coupling": (0.03, 0.05), "boundary": (0.0, 0.001),
+                     "cool_75": (-6.0, 3.0), "cool_85": (-5.5, 3.0), "cool_95": (-5.0, 3.0),
+                     "mass": (0.27, 0.25)},
+    "Main Guest": {"envelope": (0.10, 0.08), "coupling": (0.03, 0.05), "boundary": (0.0, 0.001),
+                   "cool_75": (-6.0, 3.0), "cool_85": (-5.5, 3.0), "cool_95": (-5.0, 3.0),
+                   "mass": (0.27, 0.25)},
 }
 
 MODES = ("heat", "heat_aux", "cool", "off")
