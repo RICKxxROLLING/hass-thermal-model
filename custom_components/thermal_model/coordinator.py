@@ -2161,11 +2161,12 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 out[name]["path_runtime"] = sim["runtime"][name]
                 out[name]["path_end"] = pth[-1][1]
                 out[name]["path_3h"] = next((t for m, t, _ in pth if m >= 180), pth[-1][1])
-                if name in self.sp_offsets:
-                    # IR zones report no running state: holding at setpoint looks "idle", so a
-                    # held-stage 1-hour forecast would wrongly let the room drift. Use the
-                    # thermostat path, which keeps the unit holding its setpoint.
-                    out[name]["temp_in_60"] = next((t for m, t, _ in pth if m >= 60), pth[-1][1])
+                # The 1-hour forecast comes from the thermostat path for every zone. The
+                # held-stage simulation keeps whatever stage is running now for the whole hour,
+                # so a 10-minute cooling cycle read as a full hour of cooling (a ~4 °F dip), and
+                # IR zones, which report no running state, drifted while holding at setpoint.
+                # The held-stage value stays as the fallback when there is no path.
+                out[name]["temp_in_60"] = next((t for m, t, _ in pth if m >= 60), pth[-1][1])
                 out[name]["outdoor_path"] = outdoor
 
         out["_meta"] = {
