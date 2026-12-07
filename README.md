@@ -21,7 +21,7 @@ On first setup it replays the recorder's history (default 10 days) to bootstrap.
 |---|---|
 | `sensor.thermal_model_<zone>_time_to_setpoint` | Minutes to reach the control thermostat's current setpoint. Both zones are simulated together. Attributes: `p10`, `p90`, `with_aux` |
 | `sensor.thermal_model_<zone>_free_float_temperature` | Where the zone settles with the HVAC off |
-| `sensor.thermal_model_<zone>_temperature_in_1_hour` | Prediction with the current stage held |
+| `sensor.thermal_model_<zone>_temperature_in_1_hour` | The thermostat path at +60 min (v0.11.1; was the current stage held for the hour, which read a short cycle as an hour of heating or cooling) |
 | `sensor.thermal_model_<zone>_heat_pump_heating_rate` | °F/h right now (attributes: with aux, drift) |
 | `sensor.thermal_model_<zone>_cooling_rate` | °F/h right now |
 | `sensor.thermal_model_<zone>_hvac_stage` | idle / heat_pump / heat_pump_aux / aux_only / cooling |

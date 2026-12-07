@@ -136,6 +136,12 @@ async def test_setup_entities_predict_and_backfill(hass: HomeAssistant) -> None:
     path = hass.states.get("sensor.thermal_model_upstairs_predicted_temperature_in_3_hours")
     print("path", path.state, len(path.attributes["path"]), path.attributes["runtime_minutes"])
     assert len(path.attributes["path"]) == 49
+    # The 1-hour forecast is the thermostat path at +60 min, not a held-stage run
+    t60 = hass.states.get("sensor.thermal_model_upstairs_temperature_in_1_hour")
+    at60 = next(t for ts, t in path.attributes["path"] if ts - path.attributes["path"][0][0] >= 3_600_000)
+    if t60.attributes.get("unit_of_measurement") == "°C":   # test instance runs metric
+        at60 = (at60 - 32) * 5 / 9
+    assert float(t60.state) == pytest.approx(at60, abs=0.06)
     sc = hass.states.get("sensor.thermal_model_upstairs_recovery_prediction_error")
     print("scorecard", dict(sc.attributes))
     assert sc.attributes["running"] is not None        # a recovery started during the test run
