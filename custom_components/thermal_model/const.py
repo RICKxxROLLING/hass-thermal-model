@@ -238,10 +238,37 @@ BEACH_DEFAULTS = {
     ],
 }
 
-# Figtree Cottage (Nevis): two 2-ton Cielo-controlled inverter mini-splits on NEVLEC grid power,
-# cooling only. Map from the robot vacuum: right = south. Kitchen/living (~½ of ~1,000 ft²) faces
-# east, south and north, unit on its south wall; Bedroom (~⅓) faces south and west, unit on its
-# north wall by the bathroom. Doors between them are open by day and closed at night.
+# Figtree Cottage (Nevis): two Cielo-controlled mini-splits on NEVLEC grid power, cooling only,
+# both likely fixed-speed: Kitchen Gree GWC18QD 18k BTU/h, Bedroom ComfortStar CSA12CD 12k BTU/h.
+# Two side-by-side stone gables, ridges north–south, square to the compass. East gable: "Kitchen"
+# (a bedroom with a kitchenette), one vaulted room, glazed door + small window into an unconditioned
+# sunroom on the east. West gable: Bedroom (south, vaulted) and Bathroom (north, flat ceiling, closed
+# uninsulated attic above, no AC; served by the Bedroom unit); covered porch on the west.
+# Doors between them are open by day and closed at night.
+# v0.11.2: geometry from Polycam scans, 2026-12-09 (Figtree project, cottage-model/cottage-geometry.md).
+# Construction overrides: ~45 cm rubble stone walls, single-glazed casements and French doors,
+# uninsulated corrugated metal roof on tongue-and-groove boards, gable vents and old frames.
+# mass_factor 30 checks out against the learned cooling rates (≈4.0 kW and ≈2.6 kW sensible at
+# ≈6.7 and ≈5.7 °F/h); the slow stone mass is the wall node's job.
+FIGTREE_COTTAGE_CONSTRUCTION = {
+    "u_wall": 2.0, "u_glass": 5.8, "u_roof": 4.0, "ach": 1.5, "mass_factor": 30.0,
+    "roof_solar": 0.07, "roof_faces": {"e": 0.5, "w": 0.5},
+}
+FIGTREE_COTTAGE_GEOMETRY_KITCHEN = {
+    "floor_m2": 25.3, "volume_m3": 97.8,
+    # N and S gables 14.7 m² each, plus the 19.0 m² east wall to the sunroom (unconditioned)
+    "exterior_wall_m2": 48.4, "roof_m2": 37.0,
+    "glass_m2": {"n": [1.4, 0.0], "s": [2.8, 0.0], "e": [0.0, 2.95]},   # east looks into the sunroom
+    **FIGTREE_COTTAGE_CONSTRUCTION,
+}
+FIGTREE_COTTAGE_GEOMETRY_BEDROOM = {
+    # Bedroom 13.8 m² / 54.2 m³ + Bathroom 9.7 m² / 27.1 m³
+    "floor_m2": 23.5, "volume_m3": 81.3,
+    "exterior_wall_m2": 44.5,          # S gable 15.5, W 10.9, Bathroom N 11.2 and W 6.9
+    "roof_m2": 29.2,                   # Bedroom vault 19.5 + Bathroom ceiling under the attic 9.7
+    "glass_m2": {"n": [2.5, 0.0], "s": [1.9, 0.0], "w": [0.0, 4.6]},    # west under the porch
+    **FIGTREE_COTTAGE_CONSTRUCTION,
+}
 FIGTREE_COTTAGE_DEFAULTS = {
     CONF_PROFILE: PROFILE_FIGTREE_COTTAGE,
     CONF_COOLING_ONLY: True,
@@ -291,6 +318,7 @@ FIGTREE_COTTAGE_DEFAULTS = {
             CONF_APPLIANCES_OFF: "input_boolean.cottage_fridge_freezer_unplugged",
             CONF_SOLAR_PRIOR: {"e": 0.8, "s": 0.6, "w": 0.1, "n": 0.15},
             CONF_WALL: dict(COTTAGE_WALL),
+            CONF_GEOMETRY: dict(FIGTREE_COTTAGE_GEOMETRY_KITCHEN),
             CONF_ROOMS: [],
             CONF_COMFORT_BLOCKS: [
                 {"schedule": "schedule.cottage_evening_hours", "setpoint": "input_number.cottage_evening_setpoint"},
@@ -310,6 +338,7 @@ FIGTREE_COTTAGE_DEFAULTS = {
             CONF_BOUNDARY: None,
             CONF_SOLAR_PRIOR: {"e": 0.1, "s": 0.6, "w": 0.9, "n": 0.1},
             CONF_WALL: dict(COTTAGE_WALL),
+            CONF_GEOMETRY: dict(FIGTREE_COTTAGE_GEOMETRY_BEDROOM),
             CONF_ROOMS: [],
             CONF_COMFORT_BLOCKS: [
                 {"schedule": "schedule.cottage_evening_hours", "setpoint": "input_number.cottage_evening_setpoint"},

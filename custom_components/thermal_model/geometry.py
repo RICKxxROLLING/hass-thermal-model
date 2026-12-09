@@ -13,6 +13,16 @@ the LiDAR scans measured (Beach, 2026-12-03; see docs/beach-room-geometry.md):
 Shaded glass (under a covered deck or porch) counts as SHADED_FACTOR of open
 glass, and a corner window (ne/se/sw/nw) is split between its two faces.
 
+v0.11.2: optional per-zone construction overrides inside the same block, for
+buildings that aren't Beach's insulated wood frame (Figtree Cottage: stone walls,
+single glazing, uninsulated metal roof). Absent keys keep the Beach constants:
+
+    "u_wall": 2.0, "u_glass": 5.8, "u_roof": 4.0,   # W/m²K
+    "ach": 1.5,                                     # air changes per hour
+    "mass_factor": 30.0,                            # effective heat capacity ÷ air
+    "roof_solar": 0.07,                             # glass-equivalent m² per m² of roof
+    "roof_faces": {"e": 0.5, "w": 0.5},             # where the roof slopes face
+
 Units: the model's appliance coefficient is °F/h per kW of internal gain, so its
 inverse is the zone's effective heat capacity in kWh/°F. Envelope (1/h) times
 that capacity is the effective UA.
@@ -47,23 +57,50 @@ KW_PER_F_TO_W_PER_K = 1000 * 1.8
 BTU_PER_KWH = 3412.14
 
 
+def _num(geom: dict[str, Any], key: str, default: float) -> float:
+    """A per-zone construction override, or the Beach default when absent."""
+    v = geom.get(key)
+    return default if v is None else float(v)
+
+
+def _add_face(out: dict[str, float], facing: str, area: float) -> None:
+    if facing in CORNERS:
+        for f in CORNERS[facing]:
+            out[f] += area / 2
+    elif facing in out:
+        out[facing] += area
+
+
 def effective_glass(geom: dict[str, Any]) -> dict[str, float]:
     """Effective glass area per cardinal face, in m² of open glass."""
     out = {f: 0.0 for f in FACES}
     for facing, pair in (geom.get("glass_m2") or {}).items():
         open_, shaded = (list(pair) + [0.0, 0.0])[:2]
-        eff = float(open_) + SHADED_FACTOR * float(shaded)
-        if facing in CORNERS:
-            for f in CORNERS[facing]:
-                out[f] += eff / 2
-        elif facing in out:
-            out[facing] += eff
+        _add_face(out, facing, float(open_) + SHADED_FACTOR * float(shaded))
+    return out
+
+
+def roof_solar_area(geom: dict[str, Any]) -> dict[str, float]:
+    """Sun through an uninsulated roof, as glass-equivalent m² per face (v0.11.2).
+
+    roof_m2 × roof_solar, split by roof_faces. Zero unless the zone sets both.
+    """
+    out = {f: 0.0 for f in FACES}
+    k = _num(geom, "roof_solar", 0.0)
+    faces = geom.get("roof_faces") or {}
+    roof = float(geom.get("roof_m2") or 0.0)
+    total = sum(float(v) for v in faces.values())
+    if k <= 0 or roof <= 0 or total <= 0:
+        return out
+    for facing, share in faces.items():
+        _add_face(out, facing, roof * k * float(share) / total)
     return out
 
 
 def solar_prior(geom: dict[str, Any]) -> dict[str, float]:
-    """Starting solar gains per face, from the measured glass."""
-    return {f: round(SOLAR_PER_M2 * a, 3) for f, a in effective_glass(geom).items()}
+    """Starting solar gains per face, from the measured glass (and roof, where set)."""
+    glass, roof = effective_glass(geom), roof_solar_area(geom)
+    return {f: round(SOLAR_PER_M2 * (glass[f] + roof[f]), 3) for f in FACES}
 
 
 def glass_total(geom: dict[str, Any]) -> float:
@@ -76,7 +113,8 @@ def heat_capacity_estimate(geom: dict[str, Any]) -> float | None:
     vol = geom.get("volume_m3")
     if not vol:
         return None
-    return float(vol) * AIR_KJ_PER_M3_K * EFFECTIVE_MASS_FACTOR / KWH_PER_F_TO_MJ_PER_K / 1000
+    mass = _num(geom, "mass_factor", EFFECTIVE_MASS_FACTOR)
+    return float(vol) * AIR_KJ_PER_M3_K * mass / KWH_PER_F_TO_MJ_PER_K / 1000
 
 
 def ua_estimate(geom: dict[str, Any]) -> float | None:
@@ -85,9 +123,10 @@ def ua_estimate(geom: dict[str, Any]) -> float | None:
     if wall is None:
         return None
     glass = glass_total(geom)
-    return (U_WALL * max(float(wall) - glass, 0.0) + U_GLASS * glass
-            + U_ROOF * float(geom.get("roof_m2") or 0.0)
-            + AIR_W_PER_M3_K_ACH * INFILTRATION_ACH * float(geom.get("volume_m3") or 0.0))
+    return (_num(geom, "u_wall", U_WALL) * max(float(wall) - glass, 0.0)
+            + _num(geom, "u_glass", U_GLASS) * glass
+            + _num(geom, "u_roof", U_ROOF) * float(geom.get("roof_m2") or 0.0)
+            + AIR_W_PER_M3_K_ACH * _num(geom, "ach", INFILTRATION_ACH) * float(geom.get("volume_m3") or 0.0))
 
 
 def appliance_prior(geom: dict[str, Any]) -> tuple[float, float] | None:

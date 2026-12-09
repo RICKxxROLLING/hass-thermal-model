@@ -736,6 +736,9 @@ class ThermalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "heat_sources": [src.get("name") or src.get("entity") for src in sources],
             "floor_m2": geom.get("floor_m2"), "volume_m3": geom.get("volume_m3"),
             "effective_glass_m2": {f: round(v, 2) for f, v in geo.effective_glass(geom).items()},
+            "roof_solar_glass_m2": {f: round(v, 2) for f, v in geo.roof_solar_area(geom).items()},
+            "construction": {k: geom[k] for k in ("u_wall", "u_glass", "u_roof", "ach", "mass_factor", "roof_solar")
+                             if geom.get(k) is not None} or None,
         }
 
     def _gain_input(self, z: dict[str, Any], get_state, mem: dict[str, list[bool]]) -> float:

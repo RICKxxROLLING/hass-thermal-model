@@ -140,3 +140,61 @@ def test_reset_feature_and_learned_fraction() -> None:
     assert m.theta[i] == pytest.approx(0.8)
     assert m.learned_fraction("appliance") == 0.0
     assert m.P[i][0] == 0.0
+
+
+# ---------------- v0.11.2: per-zone construction overrides, roof sun ----------------
+
+from custom_components.thermal_model.const import (  # noqa: E402
+    FIGTREE_COTTAGE_DEFAULTS, FIGTREE_COTTAGE_GEOMETRY_BEDROOM, FIGTREE_COTTAGE_GEOMETRY_KITCHEN,
+)
+
+
+def test_beach_unchanged_without_overrides() -> None:
+    """No override keys: the Beach constants, so Beach's numbers don't move."""
+    g = dict(BEACH_GEOMETRY_UPSTAIRS)
+    glass = geo.glass_total(g)
+    expect = (geo.U_WALL * (g["exterior_wall_m2"] - glass) + geo.U_GLASS * glass
+              + geo.U_ROOF * g["roof_m2"] + geo.AIR_W_PER_M3_K_ACH * geo.INFILTRATION_ACH * g["volume_m3"])
+    assert geo.ua_estimate(g) == pytest.approx(expect)
+    assert geo.roof_solar_area(g) == {"e": 0.0, "s": 0.0, "w": 0.0, "n": 0.0}
+    assert geo.solar_prior(g)["e"] == pytest.approx(1.2, abs=0.01)
+    for key in ("u_wall", "u_glass", "u_roof", "ach", "mass_factor", "roof_solar", "roof_faces"):
+        assert key not in g
+
+
+def test_overrides_change_ua_and_capacity() -> None:
+    base = {"floor_m2": 20, "volume_m3": 60, "exterior_wall_m2": 40, "roof_m2": 25,
+            "glass_m2": {"s": [4.0, 0.0]}}
+    heavy = dict(base, u_wall=2.0, u_glass=5.8, u_roof=4.0, ach=1.5, mass_factor=50.0)
+    assert geo.ua_estimate(heavy) == pytest.approx(
+        2.0 * 36 + 5.8 * 4 + 4.0 * 25 + 0.335 * 1.5 * 60)
+    assert geo.heat_capacity_estimate(heavy) == pytest.approx(geo.heat_capacity_estimate(base) * 2)
+
+
+def test_roof_sun_split_by_faces() -> None:
+    g = {"roof_m2": 40.0, "roof_solar": 0.1, "roof_faces": {"e": 1, "w": 1}, "glass_m2": {"s": [2.0, 0.0]}}
+    r = geo.roof_solar_area(g)
+    assert r["e"] == pytest.approx(2.0) and r["w"] == pytest.approx(2.0) and r["s"] == 0.0
+    p = geo.solar_prior(g)
+    assert p["e"] == pytest.approx(round(geo.SOLAR_PER_M2 * 2.0, 3))
+    assert p["s"] == pytest.approx(round(geo.SOLAR_PER_M2 * 2.0, 3))
+    assert geo.roof_solar_area(dict(g, roof_faces={"se": 1}))["s"] == pytest.approx(2.0)
+
+
+def test_figtree_cottage_geometry() -> None:
+    zones = {z["name"]: z for z in FIGTREE_COTTAGE_DEFAULTS[CONF_ZONES]}
+    assert zones["Cottage Kitchen"]["geometry"] == FIGTREE_COTTAGE_GEOMETRY_KITCHEN
+    assert zones["Cottage Bedroom"]["geometry"] == FIGTREE_COTTAGE_GEOMETRY_BEDROOM
+    k, b = FIGTREE_COTTAGE_GEOMETRY_KITCHEN, FIGTREE_COTTAGE_GEOMETRY_BEDROOM
+    # stone + metal roof: several times Beach's insulated-frame UA for the same areas
+    for g in (k, b):
+        plain = {key: v for key, v in g.items()
+                 if key not in ("u_wall", "u_glass", "u_roof", "ach", "mass_factor", "roof_solar", "roof_faces")}
+        assert geo.ua_estimate(g) > 4 * geo.ua_estimate(plain)
+        assert 250 < geo.ua_estimate(g) < 400
+    # capacity near the learned cooling-rate check (≈0.6 and ≈0.46 kWh/°F)
+    assert 0.4 < geo.heat_capacity_estimate(k) < 0.8
+    assert 0.3 < geo.heat_capacity_estimate(b) < 0.7
+    # the roof slopes face east and west and dominate the Kitchen's west and the Bedroom's east
+    assert geo.solar_prior(k)["w"] > 0 and geo.solar_prior(b)["e"] > 0
+    assert geo.solar_prior(k)["s"] > geo.solar_prior(k)["n"]
