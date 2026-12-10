@@ -230,6 +230,25 @@ with FT4BNXB24L, AHRI 213280173 (22,800 / 14,400 / 11,000 BTU/h); 10 kW strips o
   first replay saw Riley's PC as 0 W (no River 3 history yet), and a constant load teaches
   the term nothing, so its 0.02 °F/h per kW was not a measurement.
 
+
+## Construction overrides and Figtree Cottage geometry (v0.11.2)
+
+A zone's `geometry` block can now carry its own construction values; any key left out keeps
+the Beach constants (so Beach is unchanged): `u_wall`, `u_glass`, `u_roof` (W/m²K), `ach`
+(air changes per hour), `mass_factor` (effective heat capacity ÷ air), and a roof sun term,
+`roof_solar` (glass-equivalent m² per m² of roof) split over `roof_faces` (e.g. `{"e": 0.5, "w": 0.5}`).
+
+Figtree Cottage now has measured geometry (Polycam scans, 2026-12-09):
+- **Cottage Kitchen** (bedroom with kitchenette, east gable): 25.3 m², 97.8 m³, vaulted 2.85–4.88 m;
+  glass N 1.4, S 2.8 m² open, E 2.95 m² into the unconditioned sunroom (shaded).
+- **Cottage Bedroom** (west gable, Bedroom + Bathroom; the Bathroom has no unit): 23.5 m², 81.3 m³;
+  glass N 2.5, S 1.9 m² open, W 4.6 m² under the porch.
+- Construction: rubble stone walls (U 2.0), single glazing (5.8), uninsulated metal roof on boards
+  (4.0), 1.5 ACH, mass factor 30, roof sun 0.07 on east and west slopes (ridges run north–south).
+- Read-outs: about 3.5 / 2.9 MJ/K and 321 / 281 W/K (geometry estimates; no metering, so they
+  stay the basis). The solar starting values change only for a model that starts fresh; learned
+  values are kept.
+
 ## Figtree Main House profile (v0.11.0, shadow only)
 
 A third profile, **Figtree Main House**, runs as its own entry beside the Figtree Cottage entry
